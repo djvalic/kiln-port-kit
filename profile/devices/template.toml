@@ -1,0 +1,295 @@
+# Kiln OS device profile: template.
+#
+# Copy this file to devices/<id>.toml and fill it in. A value that starts
+# with "TODO" is a placeholder: `kiln-profile validate` accepts it with a
+# warning, `kiln-profile validate --strict` refuses it. devices/ad5x.toml is
+# a complete example. `kiln-profile init --from survey.json` fills in what
+# the survey found and leaves TODO(port) for the rest.
+#
+# Sizes: bytes (8388608), or a string with a unit ("8MiB", "1GiB"), or
+# "rest" (last partition only: whatever is left).
+
+# Format version of this file. Always 1 for now.
+profile_version = 1
+
+[device]
+# Full product name, as people know it.
+name = "TODO(port): Vendor Model"
+# Maker of the printer.
+vendor = "TODO(port)"
+# Model name or number.
+model = "TODO(port)"
+# Short slug used for file names: configs/<id>_defconfig, board/<id>/.
+# Lower case letters, digits and "-".
+id = "todo-printer"
+# /proc/device-tree/model under Kiln's kernel (kiln-checks compares it).
+dt_model = "TODO(port)"
+# /proc/device-tree/compatible, most specific first.
+dt_compatible = ["TODO(port): vendor,board", "TODO(port): soc-vendor,soc"]
+notes = ""
+
+[soc]
+# SoC name, e.g. "Rockchip RK3308", "Allwinner H616".
+name = "TODO(port)"
+# One of: mips, arm, aarch64, riscv.
+arch = "TODO(port): mips | arm | aarch64 | riscv"
+# little or big. Almost every printer SoC is little endian.
+endianness = "little"
+# CPU cores.
+cores = 1
+# RAM in MiB that the port must run in (the smallest variant).
+ram_mb = 256
+# Every RAM size this model ships with.
+ram_variants_mb = [256]
+# Device tree compatible of the SoC.
+compatible = ["TODO(port)"]
+# CPU features that decide the ABI: fpu, fp64, nan2008, neon, vfpv4, ...
+cpu_flags = []
+# The compiler flags the toolchain ends up with (a hint for people who
+# build outside Buildroot).
+cflags = "TODO(port)"
+notes = ""
+
+[soc.toolchain]
+# glibc, musl or uclibc. Kiln OS uses glibc.
+libc = "glibc"
+# Kernel headers the toolchain is built against: the oldest kernel the
+# userspace must run on (the vendor kernel, when Kiln chainloads from it).
+kernel_headers = "TODO(port): e.g. 5.10"
+# Buildroot lines for the arch and toolchain, copied into the generated
+# defconfig as they are. Example for MIPS32r5 little endian:
+#   "BR2_mipsel=y", "BR2_mips_32r5=y"
+br2 = []
+
+[storage]
+# emmc, nand, sd, spi-nor or usb.
+type = "emmc"
+# Block device of the whole disk on the printer.
+device = "/dev/mmcblk0"
+# gpt, mbr, mtd (raw NAND partitions), fixed (positions built into the boot
+# loader), none.
+table = "gpt"
+# Raw space before the first partition (boot ROM header, SPL, U-Boot).
+reserved_head = "1MiB"
+notes = ""
+
+# One [[storage.partitions]] per partition, in disk order.
+#   number    partition number (p1 = 1)
+#   name      name used in this profile
+#   label     GPT name / PARTNAME on the printer (kiln-checks finds
+#             partitions by it)
+#   size      size (see above)
+#   start_lba first sector (512-byte sectors), when it is fixed
+#   role      bootloader, boot, kernel, kernel_a, kernel_b, rootfs,
+#             rootfs_a, rootfs_b, boot_flag, data, recovery,
+#             recovery_kernel, vendor, other
+#   fs, mount file system and where it is mounted
+[[storage.partitions]]
+number = 1
+name = "TODO(port)"
+label = "TODO(port)"
+size = "TODO(port)"
+role = "kernel_a"
+
+[[storage.partitions]]
+number = 2
+name = "TODO(port)"
+label = "TODO(port)"
+size = "TODO(port)"
+role = "rootfs_a"
+fs = "squashfs"
+
+[[storage.partitions]]
+number = 3
+name = "TODO(port)"
+label = "TODO(port)"
+size = "TODO(port)"
+role = "kernel_b"
+
+[[storage.partitions]]
+number = 4
+name = "TODO(port)"
+label = "TODO(port)"
+size = "TODO(port)"
+role = "rootfs_b"
+fs = "squashfs"
+
+[[storage.partitions]]
+number = 5
+name = "TODO(port)"
+label = "TODO(port)"
+size = "rest"
+role = "data"
+fs = "ext4"
+mount = "/data"
+
+[boot]
+# u-boot (one you can build), vendor-u-boot (vendor build, no source),
+# vendor (other vendor loader), other.
+bootloader = "vendor-u-boot"
+bootloader_version = "TODO(port)"
+# Does Kiln ship its own boot loader for this printer: none, opt-in, default.
+kiln_bootloader = "none"
+# How Kiln's kernel gets started:
+#   own-u-boot     a U-Boot built by Kiln starts it directly
+#   chainload      the vendor kernel boots first and jumps to Kiln's kernel
+#                  (AD5X: chainload.ko, because the vendor kernel has no kexec)
+#   vendor-kernel  Kiln runs on the vendor kernel itself
+kernel_start = "TODO(port): own-u-boot | chainload | vendor-kernel"
+# How the boot loader picks a slot (flag partition, U-Boot env, ...).
+slot_select = "TODO(port)"
+# What happens when a slot fails to start (boot counter, nothing, ...).
+fallback = "TODO(port)"
+# Serial console: device and settings.
+console = "TODO(port): ttyS0,115200n8"
+notes = ""
+
+[boot.vendor_kernel]
+# uname -r of the stock kernel.
+release = "TODO(port)"
+image_format = "TODO(port)"
+# Stock /proc/cmdline.
+cmdline = "TODO(port)"
+
+[boot.kernel]
+# uname -r of Kiln's kernel for this printer (kiln-checks compares it).
+release = "TODO(port)"
+# Kernel source (git URL or path) and the commit or tag.
+source = "TODO(port)"
+source_ref = "TODO(port)"
+# Base defconfig, a fragment merged on top, and the board device tree.
+defconfig = "TODO(port)"
+config_fragment = "TODO(port)"
+dts = "TODO(port)"
+# uimage, zimage, image, fit, vmlinux, other.
+image_format = "TODO(port)"
+# Load address, as hex: "0x80f00000".
+load_addr = "TODO(port)"
+default = true
+# Words the running kernel's /proc/cmdline must hold when Kiln's kernel
+# runs (kiln-checks "kernel" stage). AD5X: ["ad5x.kernel=own"].
+cmdline_expect = []
+
+# Optional: further kernels the image carries, same fields as [boot.kernel]
+# plus name.
+# [[boot.extra_kernels]]
+# name = "mainline"
+# release = "..."
+
+# One [[mcus]] per controller board.
+#   name              your name for it (mainboard, toolhead, ...)
+#   klipper_name      Klipper's section name: "mcu" or "mcu NAME"; leave it
+#                     out for boards that are not Klipper MCUs
+#   chip              the chip (STM32F103, GD32F303, N32G455, RP2040, ...)
+#   klipper_mcu       what Klipper reports as mcu_constants.MCU
+#   connection        serial, usb or can
+#   bus               uart, rs485, rs232, usb, can, i2c, spi
+#   path, baud        serial device and speed (serial and usb)
+#   canbus_uuid       for CAN
+#   firmware          what runs on it under Kiln: klipper or vendor
+#   firmware_options  every firmware Kiln can run there
+#   flash_method      rom-bootloader, vendor-bootloader, katapult, dfu,
+#                     swd, sd-card, none, other
+#   flash_tool        the command that writes it
+#   required          Klipper needs it connected (default true)
+[[mcus]]
+name = "mainboard"
+klipper_name = "mcu"
+chip = "TODO(port)"
+connection = "serial"
+path = "TODO(port): /dev/ttyS1"
+baud = 250000
+firmware = "klipper"
+flash_method = "TODO(port)"
+required = true
+
+[display]
+# Has a screen at all.
+present = true
+# Width x height in pixels as the framebuffer reports it.
+resolution = "TODO(port): 800x480"
+# Bits per pixel: 16, 24 or 32.
+bpp = 32
+# Panel interface: lvds, mipi-dsi, rgb, spi, hdmi.
+interface = "TODO(port)"
+panel = "TODO(port)"
+# fbdev, drm or none: how HelixScreen draws.
+api = "fbdev"
+fb_device = "/dev/fb0"
+# Touch controller chip and its input device name (/proc/bus/input/devices).
+touch_controller = "TODO(port)"
+touch_name = "TODO(port)"
+# 0, 90, 180 or 270.
+rotation = 0
+# Process name of the screen UI (kiln-checks "screen" stage).
+ui_process = "helix-screen"
+
+[klipper]
+# The stock Klipper config file and directory on the vendor firmware.
+stock_config = "TODO(port)"
+stock_config_dir = "TODO(port)"
+# The stock Klipper host (fork, Python version, path).
+stock_host = "TODO(port)"
+# Config directory under Kiln OS.
+config_dir = "/home/klipper/printer_data/config"
+# Kiln's factory config for this printer (in the Kiln OS repo).
+kiln_config = "TODO(port): klipper/<id>.cfg"
+# cartesian, corexy, corexz, delta, ...
+kinematics = "TODO(port)"
+# klippy (Python) or kiln-host (Rust).
+host = "klippy"
+
+[features]
+# Strings say what and where; true/false when that's all there is to say.
+# Unknown keys are kept (with a warning).
+mmu = "none"
+camera = "TODO(port)"
+nfc = false
+power_relay = false
+sound = "TODO(port)"
+load_cell = false
+filament_sensor = "TODO(port)"
+wifi = "TODO(port)"
+ethernet = false
+chamber_light = false
+
+[updates]
+# The disk has two slots (kernel + root each).
+ab_slots = true
+# The slot Kiln OS's main system lives in: a or b.
+main_slot = "b"
+# Where the recovery OS lives: slot_a, slot_b, partition (its own
+# role = "recovery" partition) or none.
+recovery_location = "slot_a"
+# How the boot loader is told which slot to start.
+boot_flag = "TODO(port)"
+rootfs_format = "squashfs"
+# Largest root file system a slot holds.
+rootfs_max = "TODO(port)"
+# Process names of the update agent (kiln-checks "updates" stage).
+update_agent = ["S68ad5x-update-agent", "kiln-agent"]
+update_format = "kiln-os-<version>-update.zip"
+
+[kiln]
+# Which parts of Kiln OS apply to this printer.
+helixscreen = true
+recovery = true
+ab_updates = true
+kiln_host = false
+plugins = true
+# Klipper status object of Kiln's plugin manager.
+plugin_object = "ad5x_plugins"
+# Oldest plugin API version the port must offer ("MAJOR.MINOR").
+plugin_api_min = "1.0"
+# Web interfaces: fluidd, mainsail.
+web_ui = ["fluidd", "mainsail"]
+
+# Port status, one entry per stage (the stage names kiln-checks and the
+# porting guide use): todo, in-progress, done, n/a.
+[kiln.status]
+survey = "todo"
+kernel = "todo"
+klipper = "todo"
+screen = "todo"
+updates = "todo"
+plugins = "todo"

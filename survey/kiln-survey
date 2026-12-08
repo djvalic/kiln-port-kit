@@ -1,0 +1,1156 @@
+#!/bin/sh
+# kiln-survey: collect what a Kiln OS port needs from a stock Klipper printer.
+#
+# Run once on the printer (as root for the most complete result):
+#   sh kiln-survey [-o DIR]
+# or from a laptop:
+#   kiln-survey --ssh root@<printer-ip> [-o LOCAL_DIR]
+#
+# Read-only: it reads /proc, /sys, /etc, /dev and the Klipper files, runs only
+# listing commands, and writes nothing outside its own output folder.
+# Everything copied passes through a redaction filter (IP and MAC addresses,
+# serial numbers, host name, Wi-Fi names, passwords, keys and tokens).
+# See survey/README.md for the full list.
+#
+# POSIX sh only (busybox ash, dash). License: GPL-3.0.
+
+VERSION=0.1.0
+SCHEMA=1
+
+# KILN_SURVEY_ROOT=/path reads /proc, /sys, /etc, /dev and the rest from a
+# fixture tree instead of the live system (used by the tests). In that mode no
+# system commands are run; their output is read from $ROOT/.cmd/<name>.
+R="${KILN_SURVEY_ROOT:-}"
+
+MAX_KB=6144        # budget for raw/ before compression
+FILE_KB=256        # cap for one copied file
+MIN_FREE_KB=4096   # refuse to start below this much free space
+
+usage() {
+	cat <<'EOF'
+Usage:
+  kiln-survey [-o DIR] [--max-kb N]       run on the printer
+  kiln-survey --ssh USER@HOST [-o DIR] [--remote-dir DIR] [--ssh-opt OPT]
+                                          run on a printer from a laptop
+Options:
+  -o DIR          where to write the result (default /tmp; in --ssh mode,
+                  the local folder the result is copied to, default .)
+  --remote-dir D  --ssh mode: output folder on the printer (default /tmp)
+  --ssh-opt OPT   --ssh mode: extra "-o OPT" for ssh and scp (repeatable)
+  --max-kb N      size budget for the collected files (default 6144)
+  --redact [--host NAME]
+                  filter stdin to stdout with the same redaction rules
+                  (to clean a file before you share it)
+  --version       print the version
+The result is one kiln-survey-<date>.tar.gz with survey.json and raw/.
+EOF
+}
+
+# ---------------------------------------------------------------- helpers
+
+say() { printf '%s\n' "kiln-survey: $*" >&2; }
+
+# have CMD: command exists and we are on the live system
+have() { [ -z "$R" ] && command -v "$1" >/dev/null 2>&1; }
+
+# out NAME CMD [ARGS]: command output (stderr dropped, stdin closed); with a
+# fixture root, the content of $R/.cmd/NAME instead
+out() {
+	_on=$1; shift
+	if [ -n "$R" ]; then
+		cat "$R/.cmd/$_on" 2>/dev/null
+	elif command -v "$1" >/dev/null 2>&1; then
+		"$@" </dev/null 2>/dev/null
+	fi
+}
+
+# rd FILE: file content (inside the root), nothing if unreadable
+rd() { cat "$R$1" 2>/dev/null </dev/null; }
+# rd1 FILE: first line, NULs and CR removed
+rd1() { cat "$R$1" 2>/dev/null </dev/null | tr -d '\000\r' | head -n 1; }
+# lnk PATH: basename of a symlink target (sysfs driver links)
+lnk() {
+	_l=$(readlink "$R$1" 2>/dev/null) || return 0
+	[ -n "$_l" ] && printf '%s\n' "${_l##*/}"
+}
+ex() { [ -e "$R$1" ]; }
+
+# Redaction filter, awk (busybox awk compatible: no regex intervals, no
+# gensub). Mode "text" applies everything; mode "json" only the value
+# patterns (addresses, ids), not the key=value rules.
+# shellcheck disable=SC2016 # awk program, not shell
+REDACT_AWK='
+function rep(s, n,   o) { o = ""; while (n-- > 0) o = o s; return o }
+function isalnum(c) { return c ~ /^[A-Za-z0-9_]$/ }
+function keep_ip4(m, pc, nc,   p, i) {
+	if (pc ~ /^[0-9.]$/ || nc ~ /^[0-9]$/) return 1
+	if (nc == "." && substr(rest, 1, 2) ~ /^\.[0-9]$/) return 1
+	split(m, p, ".")
+	for (i = 1; i <= 4; i++) if (p[i] + 0 > 255) return 1
+	if (m ~ /^127\./ || m == "0.0.0.0" || m ~ /^255\.255\.255\./) return 1
+	return 0
+}
+function keep_ip6(m, pc, nc,   g, n, i, ne) {
+	if (isalnum(pc) || isalnum(nc) || nc == ":") return 1
+	n = split(m, g, ":"); ne = 0
+	for (i = 1; i <= n; i++) if (g[i] != "") ne++
+	if (m ~ /::/) { if (ne < 2) return 1 }
+	else if (n != 8) return 1
+	return 0
+}
+# sub_all(s, re, repl, kind): replace matches, kinds may veto a match
+function sub_all(s, re, repl, kind,   o, m, pc, nc, k) {
+	o = ""
+	while (match(s, re)) {
+		m = substr(s, RSTART, RLENGTH)
+		pc = RSTART > 1 ? substr(s, RSTART - 1, 1) : ""
+		rest = substr(s, RSTART + RLENGTH)
+		nc = substr(rest, 1, 1)
+		k = 0
+		if (kind == "ip4") k = keep_ip4(m, pc, nc)
+		else if (kind == "ip6") k = keep_ip6(m, pc, nc)
+		else if (kind == "word") k = (isalnum(pc) || pc == "-" || isalnum(nc) || nc == "-")
+		else if (kind == "mac") k = (m ~ /^00[:-]00[:-]00[:-]00[:-]00[:-]00$/ || isalnum(pc) || isalnum(nc))
+		else if (kind == "hex") k = (isalnum(pc) || isalnum(nc))
+		o = o substr(s, 1, RSTART - 1) (k ? m : repl)
+		s = rest
+	}
+	return o s
+}
+# by-id names end in _<serial>-ifNN: keep vendor and product, drop serial
+function byid(s,   o, m, i, j, p) {
+	o = ""
+	while (match(s, /by-id\/[^ \t"\047,;)]*/)) {
+		m = substr(s, RSTART, RLENGTH)
+		o = o substr(s, 1, RSTART - 1)
+		s = substr(s, RSTART + RLENGTH)
+		j = index(m, "-if"); p = j ? substr(m, 1, j - 1) : m
+		i = 0; while (match(substr(p, i + 1), /_/)) i += RSTART
+		if (i > 0) m = substr(p, 1, i) "<serial>" (j ? substr(m, j) : "")
+		o = o m
+	}
+	return o s
+}
+function host_sub(s,   o, ls, p, n, pc, nc) {
+	if (host == "") return s
+	o = ""; n = length(host)
+	while ((p = index(tolower(s), host)) > 0) {
+		pc = p > 1 ? substr(s, p - 1, 1) : ""; nc = substr(s, p + n, 1)
+		if (isalnum(pc) || pc == "-" || isalnum(nc) || nc == "-") o = o substr(s, 1, p + n - 1)
+		else o = o substr(s, 1, p - 1) "<hostname>"
+		s = substr(s, p + n)
+	}
+	return o s
+}
+function patterns(s) {
+	s = byid(s)
+	s = sub_all(s, "[a-zA-Z][a-zA-Z0-9+.-]*://[^/ \t:@]+:[^/ \t@]+@", "<url-with-login>@", "")
+	s = sub_all(s, "[Bb]earer[ \t]+[A-Za-z0-9._~+/=-]+", "Bearer <redacted>", "")
+	s = sub_all(s, MAC, "<mac>", "mac")
+	s = sub_all(s, "(enx|wlx)" rep(H, 12), "<if-mac>", "")
+	s = sub_all(s, UUID, "<uuid>", "hex")
+	s = sub_all(s, rep(H, 32), "<hex32>", "hex")
+	s = sub_all(s, "[0-9]+\\.[0-9]+\\.[0-9]+\\.[0-9]+", "<ip>", "ip4")
+	s = sub_all(s, "[0-9A-Fa-f]*:[0-9A-Fa-f:]*:[0-9A-Fa-f]*", "<ipv6>", "ip6")
+	s = host_sub(s)
+	return s
+}
+# Key names whose values are private.
+function secret_key(k) {
+	k = tolower(k)
+	gsub(/["\047]/, "", k)
+	if (k ~ /pass|psk|secret|token|cookie|credential|private|session|apikey|api_key|auth|bearer|signature|licen[cs]e/) return 1
+	if (k ~ /key$/ || k ~ /^key[_.-]/) return 1
+	if (k ~ /ssid|hostname|username|^user$|^login$|email|uuid|^uniq$|^sn$|serialno|serial_?number|serial#|ethaddr|wifi_|^mac$|[_.-]mac$|^mac[_.-]|macaddr|mac_?address|wlan_?mac|bt_?mac/) return 1
+	return 0
+}
+function serial_key(k) { k = tolower(k); gsub(/["\047]/, "", k); return k ~ /^i?serial$/ }
+# key=value tokens and "--flag value" anywhere on the line (kernel command
+# line, U-Boot env, process lists); whitespace is kept as it is
+function kv_tokens(s,   o, m, eq, k, v, pc, f, w) {
+	if (s !~ /=/ && s !~ /-[A-Za-z]/) return s
+	o = ""
+	while (match(s, /[A-Za-z0-9_.#-]+=[^ \t,;&"\047]+/)) {
+		m = substr(s, RSTART, RLENGTH)
+		o = o substr(s, 1, RSTART - 1); s = substr(s, RSTART + RLENGTH)
+		eq = index(m, "="); k = substr(m, 1, eq - 1); v = substr(m, eq + 1)
+		sub(/^-+/, "", k)
+		# plain KEY= is a common G-code parameter; 1-2 digit values are
+		# string indexes (usb "SerialNumber=3")
+		if (tolower(k) != "key" && v !~ /^[0-9][0-9]?$/ && (secret_key(k) || (serial_key(k) && v !~ /^\//)))
+			m = substr(m, 1, eq) "<redacted>"
+		o = o m
+	}
+	s = o s; o = ""
+	while (match(s, /--?[A-Za-z][A-Za-z0-9_-]*[ \t]+[^ \t]+/)) {
+		m = substr(s, RSTART, RLENGTH)
+		pc = RSTART > 1 ? substr(s, RSTART - 1, 1) : ""
+		o = o substr(s, 1, RSTART - 1); s = substr(s, RSTART + RLENGTH)
+		match(m, /^--?[A-Za-z][A-Za-z0-9_-]*[ \t]+/)
+		f = substr(m, 1, RLENGTH); w = f; sub(/[ \t]+$/, "", w); sub(/^-+/, "", w)
+		if ((pc == "" || pc == " " || pc == "\t") && secret_key(w)) m = f "<redacted>"
+		o = o m
+	}
+	return o s
+}
+function text_rules(s,   pre, key, sep, val, m, tok) {
+	# "key: value" / "key = value" at line start (configs, env, json-ish)
+	if (match(s, /^[ \t]*[#;]?[ \t]*["\047]?[A-Za-z0-9_.#-]+["\047]?[ \t]*[:=]/)) {
+		pre = substr(s, 1, RLENGTH); val = substr(s, RLENGTH + 1)
+		sep = substr(pre, length(pre), 1)
+		key = pre; sub(/[ \t]*[:=]$/, "", key); sub(/^[ \t]*[#;]?[ \t]*/, "", key)
+		if (secret_key(key) || (serial_key(key) && val !~ /^[ \t]*\//)) {
+			if (sep == "=" && match(val, /^[ \t]*[^ \t]+/) && substr(val, RLENGTH + 1) ~ /^[ \t]+[^ \t]/ && val !~ /^[ \t]*["\047]/)
+				return pre " <redacted>" substr(val, RLENGTH + 1)
+			if (val ~ /^[ \t]*$/) return s
+			return pre " <redacted>"
+		}
+	}
+	# "Serial: x", "SerialNumber: x", "SSID: x", "iSerial 3 x" inside lines
+	s = inline(s, "[Ss][Ee][Rr][Ii][Aa][Ll][ _]?([Nn][Uu][Mm][Bb][Ee][Rr]|[Nn][Oo])?[ \t]*[:=][ \t]*")
+	s = inline(s, "[Ee]?[Ss][Ss][Ii][Dd][ \t]*[:=][ \t]*")
+	s = inline(s, "[Pp][Aa][Ss][Ss][Ww]([Oo][Rr])?[Dd][ \t]*[:=][ \t]*")
+	s = inline(s, "[Tt][Oo][Kk][Ee][Nn][ \t]*[:=][ \t]*")
+	s = inline(s, "iSerial[ \t]+[0-9]+[ \t]+")
+	return kv_tokens(s)
+}
+# inline(s, re): redact the value following re (quoted string or one word),
+# but keep /dev paths (Klipper "serial: /dev/ttyS1")
+function inline(s, re,   o, v, pc) {
+	o = ""
+	while (match(s, re)) {
+		pc = RSTART > 1 ? substr(s, RSTART - 1, 1) : ""
+		o = o substr(s, 1, RSTART + RLENGTH - 1)
+		s = substr(s, RSTART + RLENGTH)
+		if (pc ~ /^[A-Za-z0-9._\/-]$/ || s ~ /^\// || s ~ /^<serial>/) continue
+		if (s ~ /^[0-9][0-9]?([ \t,;]|$)/) continue
+		if (match(s, /^"[^"]*"/) || match(s, /^\047[^\047]*\047/) || match(s, /^[^ \t,;]+/)) {
+			o = o "<redacted>"; s = substr(s, RLENGTH + 1)
+		}
+	}
+	return o s
+}
+BEGIN {
+	H = "[0-9A-Fa-f]"
+	MAC = H H "[:-]" H H "[:-]" H H "[:-]" H H "[:-]" H H "[:-]" H H
+	UUID = rep(H, 8) "-" rep(H, 4) "-" rep(H, 4) "-" rep(H, 4) "-" rep(H, 12)
+	host = tolower(host)
+}
+{
+	s = $0
+	# /proc/bus/input/devices bitmaps ("B: KEY=...") are not secrets
+	if (mode != "json" && s !~ /^B: [A-Z]+=/) s = text_rules(s)
+	print patterns(s)
+}
+'
+
+HOSTNAME_RAW=""
+redact() { awk -v mode="${1:-text}" -v host="$HOSTNAME_RAW" "$REDACT_AWK"; }
+
+# JSON helpers. ESC_AWK escapes one value per line.
+ESC_AWK='function e(s,   o, c, i) { o = ""; for (i = 1; i <= length(s); i++) { c = substr(s, i, 1); if (c == "\\" || c == "\"") o = o "\\" c; else if (c < " ") o = o " "; else o = o c } return o }'
+# js VALUE: JSON string, or null when empty
+js() {
+	if [ -z "$1" ]; then printf 'null'; return; fi
+	printf '%s' "$1" | tr '\n\r\t' '   ' | awk "$ESC_AWK"' { printf "\"%s\"", e($0) }'
+}
+# ji VALUE: integer or null
+ji() { case $1 in '' | *[!0-9]*) printf 'null' ;; *) printf '%s' "$1" ;; esac; }
+# jb VALUE: true when VALUE is 1/true/yes
+jb() { case $1 in 1 | true | yes) printf 'true' ;; *) printf 'false' ;; esac; }
+# jarr: stdin lines -> JSON array of strings (empty lines dropped)
+jarr() { awk "$ESC_AWK"' length($0) { a = a (n++ ? "," : "") "\"" e($0) "\"" } END { printf "[%s]", a }'; }
+# mul512 N: N*512 without 32-bit shell overflow
+mul512() { case $1 in '' | *[!0-9]*) ;; *) awk -v n="$1" 'BEGIN { printf "%.0f\n", n * 512 }' ;; esac; }
+
+note() { printf '%s\n' "$*" >>"$T/notes"; }
+
+# save NAME [CAP_KB]: stdin -> redact -> raw/NAME, capped
+save() {
+	_sn=$1; _cap=${2:-$FILE_KB}
+	_used=$(du -sk "$W/raw" 2>/dev/null | awk '{ print $1 }')
+	if [ "${_used:-0}" -ge "$MAX_KB" ]; then
+		cat >/dev/null
+		note "raw/$_sn skipped: size budget of $MAX_KB KB used up"
+		return 0
+	fi
+	mkdir -p "$W/raw/$(dirname "$_sn")" || return 0
+	redact text | dd bs=1024 count="$_cap" 2>/dev/null >"$W/raw/$_sn"
+	_sz=$(wc -c 2>/dev/null <"$W/raw/$_sn" | tr -d ' ')
+	if [ "${_sz:-0}" -eq 0 ]; then
+		rm -f "$W/raw/$_sn"
+	elif [ "$_sz" -ge $((_cap * 1024)) ]; then
+		printf '\n[kiln-survey: cut at %s KB]\n' "$_cap" >>"$W/raw/$_sn"
+		note "raw/$_sn was cut at $_cap KB"
+	fi
+	return 0
+}
+# savef SRC NAME [CAP_KB]: copy one file from the root
+savef() { ex "$1" && rd "$1" | save "$2" "$3"; return 0; }
+
+# ---------------------------------------------------------------- collectors
+
+collect_system() {
+	savef /proc/cpuinfo system/cpuinfo.txt
+	savef /proc/meminfo system/meminfo.txt
+	savef /proc/version system/version.txt
+	savef /etc/os-release system/os-release.txt
+	savef /proc/interrupts system/interrupts.txt
+	savef /proc/iomem system/iomem.txt
+	savef /proc/devices system/devices.txt
+	savef /proc/filesystems system/filesystems.txt
+	savef /proc/cmdline kernel/cmdline.txt
+	out uname uname -a | save system/uname.txt
+
+	ARCH=$(out uname-m uname -m)
+	[ -n "$ARCH" ] || ARCH=$(rd1 /proc/sys/kernel/arch)
+	K_RELEASE=$(rd1 /proc/sys/kernel/osrelease)
+	[ -n "$K_RELEASE" ] || K_RELEASE=$(out uname-r uname -r)
+	K_VERSION=$(rd1 /proc/sys/kernel/version)
+	[ -n "$K_VERSION" ] || K_VERSION=$(out uname-v uname -v)
+	K_CMDLINE=$(rd1 /proc/cmdline | redact text)
+
+	cpuinfo=$(rd /proc/cpuinfo)
+	CORES=$(printf '%s\n' "$cpuinfo" | grep -c '^processor')
+	[ "$CORES" -gt 0 ] 2>/dev/null || CORES=$(rd1 /sys/devices/system/cpu/present | awk -F- '{ print ($2 == "" ? 1 : $2 + 1) }')
+	CPU_MODEL=$(printf '%s\n' "$cpuinfo" | awk -F': *' 'tolower($1) ~ /^(model name|cpu model|cpu)[ \t]*$/ && $2 != "" { print $2; exit }')
+	[ -n "$CPU_MODEL" ] || CPU_MODEL=$(printf '%s\n' "$cpuinfo" | awk -F': *' 'tolower($1) ~ /^(processor)[ \t]*$/ && $2 ~ /[A-Za-z]/ { print $2; exit }')
+	SOC_HW=$(printf '%s\n' "$cpuinfo" | awk -F': *' 'tolower($1) ~ /^(hardware|system type|machine)[ \t]*$/ && $2 != "" { print $2; exit }')
+
+	DT=""
+	for d in /proc/device-tree /sys/firmware/devicetree/base; do
+		ex "$d/compatible" && { DT=$d; break; }
+	done
+	DT_MODEL=""; DT_COMPAT=""
+	if [ -n "$DT" ]; then
+		DT_MODEL=$(rd "$DT/model" | tr -d '\000' | tr '\n' ' ')
+		DT_COMPAT=$(rd "$DT/compatible" | tr '\000' '\n' | grep -v '^$')
+		# compact device tree map: node, compatible, status
+		find "$R$DT/" -name compatible 2>/dev/null | sort | head -n 4000 | while read -r f; do
+			node=${f%/compatible}; rel=${node#"$R$DT"}
+			st=$(tr -d '\000' 2>/dev/null <"$node/status")
+			printf '%s: %s%s\n' "${rel:-/}" "$(tr '\000' ' ' 2>/dev/null <"$f")" "${st:+ [$st]}"
+		done | save system/device-tree.txt
+		for p in chosen/u-boot,version chosen/bootloader; do
+			ex "$DT/$p" && { printf '%s: ' "$p"; rd "$DT/$p" | tr -d '\000'; echo; } | save bootloader/dt-chosen.txt
+		done
+	fi
+	SOC_MODEL=$SOC_HW
+	[ -n "$SOC_MODEL" ] || SOC_MODEL=$(printf '%s\n' "$DT_COMPAT" | tail -n 1)
+	MEM_KB=$(rd /proc/meminfo | awk '/^MemTotal:/ { print $2; exit }')
+	PY=""
+}
+
+collect_kernel() {
+	rd /proc/modules | awk '{ print $1 }' | sort >"$T/modules"
+	ex /proc/modules || note "no /proc/modules: kernel without loadable module support (drivers are built in)"
+	out lsmod lsmod | save kernel/lsmod.txt
+	if ex /proc/config.gz; then
+		rd /proc/config.gz | gzip -dc 2>/dev/null | save kernel/config.txt 512
+	elif ex "/boot/config-$K_RELEASE"; then
+		savef "/boot/config-$K_RELEASE" kernel/config.txt 512
+	else
+		note "no kernel config found (/proc/config.gz missing)"
+	fi
+	out dmesg dmesg >"$T/dmesg"
+	if [ -s "$T/dmesg" ]; then
+		head -n 300 "$T/dmesg" | save kernel/dmesg-head.txt 128
+		grep -i -E 'machine|model|soc|board|cpu|clock|mmc|emmc|nand|mtd|ubi|tty|uart|serial|usb [0-9]|fb[0-9]|framebuffer|drm|panel|lcd|backlight|touch|goodix|input:|i2c|spi|video|camera|snd|audio|wlan|wifi|bluetooth|eth[0-9]|gpio|pwm|watchdog|rtc' "$T/dmesg" |
+			head -n 600 | save kernel/dmesg-hardware.txt 128
+	else
+		note "dmesg not readable (run as root for kernel messages)"
+	fi
+	rm -f "$T/dmesg"
+}
+
+collect_bootloader() {
+	BOOT_TYPE=""; ENV_OK=0
+	out fw_printenv fw_printenv >"$T/env"
+	if [ -s "$T/env" ]; then
+		ENV_OK=1; BOOT_TYPE="u-boot"
+		save bootloader/fw_printenv.txt <"$T/env"
+	elif [ -z "$R" ] && ! command -v fw_printenv >/dev/null 2>&1; then
+		note "fw_printenv not installed; U-Boot environment not read"
+	fi
+	rm -f "$T/env"
+	# version strings and boot variables from the start of boot media
+	{
+		if [ -n "$R" ]; then
+			cat "$R/.cmd/boot-strings" 2>/dev/null
+		else
+			for dev in /dev/mmcblk0boot0 /dev/mmcblk0boot1 /dev/mmcblk0 /dev/mmcblk1 /dev/mtd0 /dev/mtd1 /dev/mtd2; do
+				[ -r "$dev" ] || continue
+				dd if="$dev" bs=65536 count=128 2>/dev/null | tr '\000' '\n' |
+					grep -a -E '^(bootcmd|bootargs|bootdelay|baudrate|bootfile|fdtfile|boot_targets)=|U-Boot (SPL )?20[0-9][0-9]\.[0-9]|Barebox|barebox-20' 2>/dev/null |
+					tr -cd '\12\40-\176' | cut -c1-300 | sed "s#^#${dev##*/}: #"
+			done
+		fi
+	} | awk '!seen[$0]++' | head -n 60 >"$T/bstr"
+	if [ -s "$T/bstr" ]; then
+		save bootloader/boot-media-strings.txt <"$T/bstr"
+		if [ -z "$BOOT_TYPE" ]; then
+			if grep -q 'U-Boot' "$T/bstr"; then BOOT_TYPE="u-boot"
+			elif grep -qi 'barebox' "$T/bstr"; then BOOT_TYPE=barebox; fi
+		fi
+	fi
+	rm -f "$T/bstr"
+	[ -n "$BOOT_TYPE" ] || { ex /proc/device-tree/chosen/u-boot,version && BOOT_TYPE="u-boot"; }
+}
+
+collect_storage() {
+	savef /proc/partitions storage/partitions.txt
+	savef /proc/mounts storage/mounts.txt
+	savef /etc/fstab storage/fstab.txt
+	savef /proc/mtd storage/mtd.txt
+	savef /proc/swaps storage/swaps.txt
+	out df-k df -k | save storage/df.txt
+	out fdisk-l fdisk -l | save storage/fdisk.txt
+	out blkid blkid | save storage/blkid.txt
+	out lsblk lsblk -o NAME,SIZE,TYPE,FSTYPE,MOUNTPOINT,PARTLABEL | save storage/lsblk.txt
+	ex /sys/class/ubi && for u in "$R"/sys/class/ubi/ubi*; do
+		[ -e "$u/name" ] || continue
+		printf '%s: %s %s bytes\n' "${u##*/}" "$(cat "$u/name" 2>/dev/null)" "$(cat "$u/data_bytes" 2>/dev/null)"
+	done | save storage/ubi.txt
+
+	rootdev=$(printf '%s\n' "$K_CMDLINE" | tr ' ' '\n' | sed -n 's#^root=/dev/##p' | head -n 1)
+	rd /proc/mounts | awk -v rootdev="$rootdev" '{
+		d = $1; if (d == "/dev/root" && rootdev != "") d = "/dev/" rootdev
+		if (d ~ /^\/dev\//) { sub(/^\/dev\//, "", d); if (!(d in m)) { m[d] = 1; print d "\t" $2 "\t" $3 } }
+	}' >"$T/mounts"
+
+	: >"$T/storage"
+	for b in "$R"/sys/block/*; do
+		[ -e "$b" ] || continue
+		dev=${b##*/}
+		case $dev in loop* | ram* | zram* | nbd* | dm-* | md* | mtdblock* | sr* | fd*) continue ;; esac
+		case $dev in
+		mmcblk*boot*) type=mmc-boot ;;
+		mmcblk*) t=$(cat "$b/device/type" 2>/dev/null); case $t in SD) type=sd ;; *) type=emmc ;; esac ;;
+		nvme*) type=nvme ;;
+		sd*) case $(readlink "$b" 2>/dev/null) in */usb*) type=usb ;; *) type=scsi ;; esac ;;
+		*) type=other ;;
+		esac
+		size=$(mul512 "$(cat "$b/size" 2>/dev/null)")
+		table=""
+		if [ -z "$R" ] && [ -r "/dev/$dev" ] && [ "$type" != mmc-boot ]; then
+			sig=$(dd if="/dev/$dev" bs=512 skip=1 count=1 2>/dev/null | dd bs=8 count=1 2>/dev/null)
+			if [ "$sig" = "EFI PART" ]; then table=gpt
+			elif dd if="/dev/$dev" bs=1 skip=510 count=2 2>/dev/null | od -An -tx1 2>/dev/null | grep -q '55 *aa'; then table=mbr; fi
+		elif [ -n "$R" ]; then
+			table=$(cat "$b/.table" 2>/dev/null)
+		fi
+		parts=""
+		for p in "$b/$dev"*; do
+			[ -e "$p/partition" ] || continue
+			pn=${p##*/}
+			plabel=$(sed -n 's/^PARTNAME=//p' "$p/uevent" 2>/dev/null)
+			psize=$(mul512 "$(cat "$p/size" 2>/dev/null)")
+			pmount=$(awk -F'\t' -v d="$pn" '$1 == d { print $2; exit }' "$T/mounts")
+			pfs=$(awk -F'\t' -v d="$pn" '$1 == d { print $3; exit }' "$T/mounts")
+			[ -n "$pfs" ] || pfs=$(fs_type "$pn")
+			parts="$parts${parts:+,}{\"name\":$(js "$pn"),\"label\":$(js "$plabel"),\"size_bytes\":$(ji "$psize"),\"fs\":$(js "$pfs"),\"mount\":$(js "$pmount")}"
+		done
+		printf '{"device":%s,"type":%s,"size_bytes":%s,"table":%s,"partitions":[%s]}\n' \
+			"$(js "/dev/$dev")" "$(js "$type")" "$(ji "$size")" "$(js "$table")" "$parts" >>"$T/storage"
+		if [ "$type" = emmc ] || [ "$type" = sd ]; then
+			for f in name type manfid oemid rev hwrev fwrev csd_rev erase_size preferred_erase_size; do
+				[ -r "$b/device/$f" ] && printf '%s: %s\n' "$f" "$(cat "$b/device/$f")"
+			done | save "storage/$dev-info.txt"
+		fi
+	done
+	# raw NAND / SPI flash
+	if ex /proc/mtd; then
+		parts=$(rd /proc/mtd | awk -v q='"' 'NR > 1 && $1 ~ /^mtd[0-9]+:/ {
+			n = $1; sub(/:$/, "", n); l = $4; gsub(/"/, "", l)
+			sz = sprintf("%.0f", ("0x" $2) + 0); if (sz == "0") { h = tolower($2); sz = 0; for (i = 1; i <= length(h); i++) sz = sz * 16 + index("0123456789abcdef", substr(h, i, 1)) - 1; sz = sprintf("%.0f", sz) }
+			printf "%s{\"name\":\"%s\",\"label\":\"%s\",\"size_bytes\":%s,\"fs\":null,\"mount\":null}", (c++ ? "," : ""), n, l, sz
+		}')
+		[ -n "$parts" ] && printf '{"device":"mtd","type":"mtd","size_bytes":null,"table":null,"partitions":[%s]}\n' "$parts" >>"$T/storage"
+	fi
+}
+
+# fs_type PART: filesystem of an unmounted partition (blkid, then magic)
+fs_type() {
+	[ -z "$R" ] || { cat "$R/sys/class/block/$1/.fs" 2>/dev/null; return 0; }
+	[ -r "/dev/$1" ] || return 0
+	if command -v blkid >/dev/null 2>&1; then
+		_t=$(blkid -c /dev/null -o value -s TYPE "/dev/$1" 2>/dev/null </dev/null)
+		case $_t in *[!A-Za-z0-9_]*) _t="" ;; esac
+		[ -n "$_t" ] || _t=$(blkid "/dev/$1" 2>/dev/null </dev/null | sed -n 's/.* TYPE="\([^"]*\)".*/\1/p')
+		case $_t in *[!A-Za-z0-9_]*) _t="" ;; esac
+		[ -n "$_t" ] && { printf '%s\n' "$_t"; return 0; }
+	fi
+	command -v od >/dev/null 2>&1 || return 0
+	_m=$(dd if="/dev/$1" bs=4 count=1 2>/dev/null | od -An -tx1 | tr -d ' \n')
+	case $_m in 68737173) echo squashfs; return 0 ;; 31181006) echo ubifs; return 0 ;; esac
+	_m=$(dd if="/dev/$1" bs=1 skip=1080 count=2 2>/dev/null | od -An -tx1 | tr -d ' \n')
+	[ "$_m" = 53ef ] && { echo ext; return 0; }
+	_m=$(dd if="/dev/$1" bs=1 skip=1024 count=4 2>/dev/null | od -An -tx1 | tr -d ' \n')
+	[ "$_m" = 1020f5f2 ] && { echo f2fs; return 0; }
+	_m=$(dd if="/dev/$1" bs=1 skip=54 count=3 2>/dev/null)
+	[ "$_m" = FAT ] && { echo vfat; return 0; }
+	_m=$(dd if="/dev/$1" bs=1 skip=82 count=3 2>/dev/null)
+	[ "$_m" = FAT ] && echo vfat
+	return 0
+}
+
+collect_init() {
+	init1=$(rd1 /proc/1/comm)
+	exe1=$(lnk /proc/1/exe)
+	INIT_TYPE=unknown
+	case $init1 in
+	systemd) INIT_TYPE=systemd ;;
+	procd) INIT_TYPE=procd ;;
+	runit*) INIT_TYPE=runit ;;
+	s6-svscan) INIT_TYPE=s6 ;;
+	*)
+		if [ "$exe1" = busybox ] || [ "$init1" = linuxrc ]; then INIT_TYPE=busybox-init
+		elif ex /sbin/openrc; then INIT_TYPE=openrc
+		elif [ "$init1" = init ] && ex /etc/inittab; then INIT_TYPE=sysvinit
+		fi ;;
+	esac
+	savef /etc/inittab init/inittab.txt
+	: >"$T/services"
+	if [ "$INIT_TYPE" = systemd ]; then
+		out systemctl systemctl list-unit-files --type=service --no-legend --no-pager | save init/systemd-unit-files.txt
+		out systemctl-running systemctl list-units --type=service --state=running --no-legend --no-pager |
+			tee "$T/sd" | save init/systemd-running.txt
+		awk '{ for (i = 1; i <= NF; i++) if ($i ~ /\.service$/) { sub(/\.service$/, "", $i); print $i; break } }' "$T/sd" >>"$T/services"
+		rm -f "$T/sd"
+	fi
+	# shellcheck disable=SC2129
+	for d in /etc/init.d /etc/rc.d/init.d; do
+		ex "$d" || continue
+		for f in "$R$d"/*; do
+			[ -f "$f" ] || continue
+			n=${f##*/}
+			case $n in rcS | rcK | README | functions | *.sh.orig | *~) continue ;; esac
+			echo "$n"
+		done
+	done >>"$T/services"
+	for f in "$R"/etc/supervisor/conf.d/*.conf "$R"/etc/supervisord.d/*.ini; do
+		[ -f "$f" ] && sed -n 's/^\[program:\(.*\)\]/supervisor:\1/p' "$f"
+	done >>"$T/services" 2>/dev/null
+	for f in "$R"/etc/service/* "$R"/etc/sv/*; do [ -d "$f" ] && echo "runit:${f##*/}"; done >>"$T/services"
+	sort -u "$T/services" -o "$T/services" 2>/dev/null
+	save init/services.txt <"$T/services"
+}
+
+# processes: comm<TAB>cmdline (no pids), kernel threads skipped
+collect_processes() {
+	: >"$T/procs"
+	for p in "$R"/proc/[0-9]*; do
+		[ -r "$p/cmdline" ] || continue
+		cl=$(tr '\000' ' ' 2>/dev/null <"$p/cmdline" | cut -c1-240)
+		[ -n "$cl" ] || continue
+		cm=$(cat "$p/comm" 2>/dev/null)
+		case $cl in *kiln-survey* | *"sh -s -- --remote"*) continue ;; esac
+		printf '%s\t%s\n' "$cm" "$cl" >>"$T/procs"
+		case $cl in
+		*klippy.py* | *" -m klippy"*)
+			KLIPPY_PID=${p##*/}; KLIPPY_CMD=$cl ;;
+		*/moonraker.py* | *" -m moonraker"*) MOON_CMD=$cl ;;
+		*printer.cfg*)
+			# another Klipper host program (vendor build or a port)
+			case $cm in sh | ash | bash | tail | cat | less | vi | nano) ;; *)
+				[ -z "$HOST_PID" ] && HOST_PID=${p##*/} && HOST_CMD=$cl ;;
+			esac ;;
+		esac
+	done
+	if [ -z "$KLIPPY_PID" ] && [ -n "$HOST_PID" ]; then
+		KLIPPY_PID=$HOST_PID; KLIPPY_CMD=$HOST_CMD
+		note "Klipper host is not klippy.py: $(printf '%s' "$HOST_CMD" | cut -d' ' -f1 | redact)"
+	fi
+	sort -u "$T/procs" | save processes.txt 64
+	# programs that are not part of a plain Linux + Klipper stack
+	awk -F'\t' '
+	BEGIN {
+		n = split("init linuxrc systemd kthreadd sh ash bash dash busybox login getty agetty sshd dropbear sftp-server udhcpc dhcpcd dhclient wpa_supplicant hostapd NetworkManager nm-dispatcher connmand dnsmasq avahi-daemon dbus-daemon dbus-broker crond cron atd syslogd klogd rsyslogd syslog-ng journald ntpd chronyd timesyncd udevd mdev nginx lighttpd httpd klippy moonraker KlipperScreen helix-screen helixscreen crowsnest ustreamer mjpg_streamer camera-streamer sleep tail cat ps awk sed grep sort head find dd tr cut wc tar gzip tee xargs od uniq polkitd rpcbind haveged ModemManager bluetoothd wpa_cli iwd agetty sudo su watchdog acpid irqbalance rngd", k, " ")
+		for (i = 1; i <= n; i++) known[k[i]] = 1
+	}
+	{
+		c = $1; l = $2
+		if (c ~ /^systemd/ || c ~ /^kworker/ || c ~ /^\(sd-/) next
+		if (c ~ /^python/) {
+			if (l ~ /klippy|moonraker|KlipperScreen|crowsnest|kiln-survey/) next
+			m = split(l, w, " "); s = ""
+			for (i = 2; i <= m; i++) if (w[i] !~ /^-/) { s = w[i]; break }
+			sub(/.*\//, "", s); print "python:" s; next
+		}
+		if (!(c in known)) print c
+	}' "$T/procs" | sort -u >"$T/vendor"
+}
+
+collect_serial() {
+	: >"$T/serial"
+	for f in "$R"/dev/tty*; do
+		[ -e "$f" ] || continue
+		n=${f##*/}
+		case $n in
+		ttyS[0-9]* | ttyUSB* | ttyACM* | ttyAMA* | ttymxc* | ttySAC* | ttyGS* | ttyHS* | ttyFIQ* | ttyMSM* | ttyO[0-9]* | ttyLP* | ttySTM* | ttyTHS* | ttyMV* | ttyXRUSB* | ttyCH343USB* | ttyRPMSG*) ;;
+		*) continue ;;
+		esac
+		if ex "/sys/class/tty/$n"; then
+			ex "/sys/class/tty/$n/device" || continue
+			t=$(rd1 "/sys/class/tty/$n/type")
+			[ "$t" = 0 ] && continue
+		fi
+		drv=$(lnk "/sys/class/tty/$n/device/driver")
+		printf '/dev/%s\t%s\n' "$n" "$drv" >>"$T/serial"
+	done
+	{
+		if ex /dev/serial/by-id; then
+			for f in "$R"/dev/serial/by-id/* "$R"/dev/serial/by-path/*; do
+				[ -e "$f" ] || [ -L "$f" ] || continue
+				printf '%s -> %s\n' "${f#"$R"}" "$(readlink "$f")"
+			done
+		fi
+		rd /proc/tty/drivers
+		rd /proc/tty/driver/serial
+	} | save serial/ports.txt
+	# serial devices klippy has open right now
+	: >"$T/klippy-fds"
+	if [ -n "$KLIPPY_PID" ]; then
+		for fd in "$R/proc/$KLIPPY_PID/fd"/*; do
+			l=$(readlink "$fd" 2>/dev/null) || continue
+			case $l in /dev/tty* | /dev/serial/* | /tmp/*mcu* | /run/*mcu*) echo "$l" >>"$T/klippy-fds" ;; esac
+		done
+	fi
+}
+
+collect_usb() {
+	: >"$T/usb"
+	for d in "$R"/sys/bus/usb/devices/*; do
+		[ -r "$d/idVendor" ] || continue
+		id="$(cat "$d/idVendor"):$(cat "$d/idProduct")"
+		name=$(printf '%s %s' "$(cat "$d/manufacturer" 2>/dev/null)" "$(cat "$d/product" 2>/dev/null)" | sed 's/^ *//; s/ *$//')
+		drv=""
+		for i in "$d"/"${d##*/}":*; do
+			[ -L "$i/driver" ] && drv="$drv${drv:+,}$(basename "$(readlink "$i/driver")")"
+		done
+		printf '%s\t%s\t%s\t%s\n' "${d##*/}" "$id" "$name" "$drv" >>"$T/usb"
+	done
+	{ out lsusb lsusb; echo; echo "# bus-path id name drivers"; cat "$T/usb"; } | save usb/devices.txt
+}
+
+collect_display() {
+	: >"$T/fb"
+	for g in "$R"/sys/class/graphics/fb[0-9]*; do
+		[ -e "$g" ] || continue
+		res=$(sed -n '1s/^[A-Za-z]*:\([0-9]*x[0-9]*\).*/\1/p' "$g/modes" 2>/dev/null)
+		[ -n "$res" ] || res=$({ tr ',' 'x' <"$g/virtual_size"; } 2>/dev/null)
+		printf '%s\t%s\t%s\t%s\n' "${g##*/}" "$(cat "$g/name" 2>/dev/null)" "$res" "$(cat "$g/bits_per_pixel" 2>/dev/null)" >>"$T/fb"
+		for f in name modes virtual_size bits_per_pixel stride rotate; do
+			[ -r "$g/$f" ] && printf '%s/%s: %s\n' "${g##*/}" "$f" "$(tr '\n' ' ' <"$g/$f")"
+		done
+	done | save display/framebuffer.txt
+	: >"$T/drm"
+	for c in "$R"/sys/class/drm/card*; do
+		[ -e "$c" ] || continue
+		n=${c##*/}
+		case $n in
+		*-*) printf '%s\t%s\t%s\t%s\n' "$n" "$(cat "$c/status" 2>/dev/null)" "$(head -n 1 "$c/modes" 2>/dev/null)" "" >>"$T/drm" ;;
+		card[0-9]*) printf '%s\t%s\t%s\t%s\n' "$n" "" "" "$(lnk "/sys/class/drm/$n/device/driver")" >>"$T/drm" ;;
+		esac
+	done
+	save display/drm.txt <"$T/drm"
+	savef /proc/bus/input/devices display/input-devices.txt
+	rd /proc/bus/input/devices | awk '
+		/^I:/ { name = ""; h = ""; abs = "" }
+		/^N: Name=/ { name = $0; sub(/^N: Name="?/, "", name); sub(/"$/, "", name) }
+		/^H: Handlers=/ { h = $0; sub(/^H: Handlers=/, "", h) }
+		/^B: ABS=/ { abs = $0; sub(/^B: ABS=/, "", abs) }
+		function done() {
+			if (name != "" && abs != "" && abs != "0" && tolower(name) !~ /accel|gyro|joystick|gamepad|mouse/) {
+				ev = ""; n = split(h, w, " "); for (i = 1; i <= n; i++) if (w[i] ~ /^event/) ev = w[i]
+				print name (ev != "" ? " (" ev ")" : "")
+			}
+			name = ""
+		}
+		/^$/ { done() }
+		END { done()
+		}' >"$T/touch"
+	for b in "$R"/sys/class/backlight/*; do
+		[ -e "$b" ] && echo "${b##*/}: $(cat "$b/brightness" 2>/dev/null)/$(cat "$b/max_brightness" 2>/dev/null)"
+	done | save display/backlight.txt
+}
+
+collect_misc_hw() {
+	: >"$T/cams"
+	for v in "$R"/dev/video*; do
+		[ -e "$v" ] || continue
+		n=${v##*/}
+		printf '%s\t%s\n' "/dev/$n" "$(rd1 "/sys/class/video4linux/$n/name")" >>"$T/cams"
+	done
+	save video/devices.txt <"$T/cams"
+	: >"$T/i2c"
+	for a in "$R"/sys/class/i2c-adapter/i2c-* "$R"/sys/bus/i2c/devices/i2c-*; do
+		[ -e "$a" ] || continue
+		n=${a##*/}
+		grep -q "^$n	" "$T/i2c" 2>/dev/null && continue
+		devs=$(for c in "$R"/sys/bus/i2c/devices/"${n#i2c-}"-*; do
+			[ -e "$c" ] && printf '%s %s;' "${c##*/}" "$(cat "$c/name" 2>/dev/null)"
+		done)
+		printf '%s\t%s\t%s\n' "$n" "$(cat "$a/name" 2>/dev/null)" "$devs" >>"$T/i2c"
+	done
+	[ -s "$T/i2c" ] || for a in "$R"/dev/i2c-*; do [ -e "$a" ] && printf '%s\t\t\n' "${a##*/}" >>"$T/i2c"; done
+	: >"$T/spi"
+	for s in "$R"/sys/bus/spi/devices/*; do
+		[ -e "$s" ] || continue
+		printf '%s\t%s\t%s\n' "${s##*/}" "$(sed -n 's/^OF_COMPATIBLE_0=//p; s/^MODALIAS=//p' "$s/uevent" 2>/dev/null | head -n 1)" "$(lnk "/sys/bus/spi/devices/${s##*/}/driver")" >>"$T/spi"
+	done
+	for s in "$R"/dev/spidev*; do
+		[ -e "$s" ] || continue
+		grep -q "^${s##*/spidev}	" "$T/spi" 2>/dev/null || printf '%s\t%s\t%s\n' "${s##*/}" "" "spidev" >>"$T/spi"
+	done
+	: >"$T/gpio"
+	for g in "$R"/sys/class/gpio/gpiochip*; do
+		[ -e "$g" ] || continue
+		printf '%s\t%s\t%s\t%s\n' "${g##*/}" "$(cat "$g/label" 2>/dev/null)" "$(cat "$g/base" 2>/dev/null)" "$(cat "$g/ngpio" 2>/dev/null)" >>"$T/gpio"
+	done
+	if [ ! -s "$T/gpio" ]; then
+		for g in "$R"/dev/gpiochip*; do [ -e "$g" ] && printf '%s\t\t\t\n' "${g##*/}" >>"$T/gpio"; done
+	fi
+	{ echo "# i2c"; cat "$T/i2c"; echo "# spi"; cat "$T/spi"; echo "# gpio"; cat "$T/gpio"; out gpiodetect gpiodetect; } | save buses/buses.txt
+	ex /sys/kernel/debug/gpio && savef /sys/kernel/debug/gpio buses/debug-gpio.txt
+	ex /sys/kernel/debug/pinctrl/pinctrl-handles && savef /sys/kernel/debug/pinctrl/pinctrl-handles buses/pinctrl-handles.txt
+	savef /proc/asound/cards audio/cards.txt
+	rd /proc/asound/cards | sed -n 's/^ *[0-9][0-9]* \[[^]]*\]: *//p' >"$T/audio"
+	: >"$T/net"
+	for n in "$R"/sys/class/net/*; do
+		[ -d "$n" ] || continue
+		nm=${n##*/}
+		w=0; { [ -d "$n/wireless" ] || [ -e "$n/phy80211" ]; } && w=1
+		printf '%s\t%s\t%s\n' "$nm" "$(lnk "/sys/class/net/$nm/device/driver")" "$w" >>"$T/net"
+	done
+	save network/interfaces.txt <"$T/net"
+	{
+		for f in /etc/version /etc/issue /etc/buildroot-version /etc/sw-versions /etc/openwrt_release /etc/debian_version /etc/lsb-release; do
+			ex "$f" && { echo "== $f"; rd "$f" | head -n 40; }
+		done
+	} | save system/release-files.txt
+}
+
+# ---------------------------------------------------------------- Klipper
+
+UPSTREAM_EXTRAS="__init__ ad5206 adc_scaled adc_temperature ads1220 ads131m0x ads1x1x adxl345 aht10
+aio_executor angle axis_twist_compensation bed_mesh bed_screws bed_tilt bltouch bme280 bmi160
+board_pins bulk_sensor bus buttons canbus_ids canbus_stats controller_fan cs1237 dac084S085
+delayed_gcode delta_calibrate display display_status dotstar ds18b20 duplicate_pin_override
+endstop_phase error_mcu exclude_object extruder_stepper fan fan_generic filament_motion_sensor
+filament_switch_sensor firmware_retraction force_move garbage_collection gcode_arcs gcode_button
+gcode_macro gcode_move hall_filament_width_sensor heater_bed heater_fan heater_generic heaters
+homing homing_heaters homing_override htu21d hx71x icm20948 idle_timeout input_shaper ldc1612 led
+lis2dw lis3dh lm75 load_cell load_cell_probe manual_probe manual_stepper mcp4018 mcp4451 mcp4728
+motion_queuing motion_report mpu9250 multi_pin neopixel output_pin palette2 pause_resume pca9533
+pca9632 pid_calibrate print_stats probe probe_eddy_current pulse_counter pwm_cycle_time pwm_tool
+quad_gantry_level query_adc query_endstops replicape resonance_tester respond rpi_temperature
+safe_z_home samd_sercom save_variables screws_tilt_adjust sdcard_loop servo shaper_calibrate
+shaper_defs sht3x skew_correction smart_effector sos_filter spi_temperature static_digital_output
+static_pwm_clock statistics stepper_buzz stepper_enable sx1509 temperature_combined temperature_fan
+temperature_host temperature_mcu temperature_probe temperature_sensor temperature_sensors.cfg
+thermistor tmc tmc2130 tmc2208 tmc2209 tmc2240 tmc2660 tmc5160 tmc5262 tmc_uart trigger_analog
+tsl1401cl_filament_width_sensor tuning_tower verify_heater virtual_sdcard z_thermal_adjust z_tilt"
+UPSTREAM_KINEMATICS="__init__ cartesian corexy corexz delta deltesian extruder generic_cartesian
+hybrid_corexy hybrid_corexz idex_modes kinematic_stepper none polar rotary_delta winch"
+UPSTREAM_DATE=2026-11-10
+
+collect_klipper() {
+	KDIR=""; KCFG=""; KLOG=""; KVER=""
+	if [ -n "$KLIPPY_CMD" ]; then
+		# shellcheck disable=SC2086 # split the command line into words
+		set -- $KLIPPY_CMD
+		cwd=$(readlink "$R/proc/$KLIPPY_PID/cwd" 2>/dev/null)
+		PYEXE=$(readlink "$R/proc/$KLIPPY_PID/exe" 2>/dev/null)
+		seen=0; prev=""
+		while [ $# -gt 0 ]; do
+			case $1 in
+			*klippy.py)
+				k=$1; case $k in /*) ;; *) k="$cwd/$k" ;; esac
+				KDIR=$(dirname "$(dirname "$k")"); seen=1 ;;
+			klippy) [ "$prev" = -m ] && { KDIR=$cwd; seen=1; } ;;
+			-l | --logfile) shift; KLOG=$1 ;;
+			-a | -I | -o | -d | --api-server | --input-tty | --dictionary) shift ;;
+			-*) ;;
+			*.cfg) [ -z "$KCFG" ] && KCFG=$1 ;;
+			*) [ "$seen" = 1 ] && [ -z "$KCFG" ] && KCFG=$1 ;;
+			esac
+			prev=$1
+			shift
+		done
+		case $KCFG in /*) ;; ?*) KCFG="$cwd/$KCFG" ;; esac
+		case $KLOG in /*) ;; ?*) KLOG="$cwd/$KLOG" ;; esac
+	else
+		note "no running Klipper host found; Klipper paths were guessed"
+	fi
+	if [ -z "$KDIR" ] || ! ex "$KDIR/klippy"; then
+		KDIR=""
+		for d in /home/*/klipper /usr/data/klipper /usr/share/klipper /opt/klipper /root/klipper /data/klipper /usr/lib/klipper /mnt/UDISK/klipper /home/*/*/klipper; do
+			ex "$d/klippy/klippy.py" && { KDIR=$d; break; }
+		done
+	fi
+	if [ -z "$KCFG" ] || ! ex "$KCFG"; then
+		KCFG=""
+		: >"$T/cfgs"
+		for d in /home/*/printer_data/config /usr/data/printer_data/config /root/printer_data/config /mnt/UDISK/printer_data/config /data/printer_data/config /home/*/klipper_config /opt/config /usr/data/config /data/config /userdata/printer_data/config; do
+			ex "$d/printer.cfg" && echo "$d/printer.cfg" >>"$T/cfgs"
+		done
+		if [ ! -s "$T/cfgs" ]; then
+			for d in /home /usr/data /opt /root /data /mnt/UDISK /userdata /board-resource; do
+				ex "$d" && find "$R$d" -maxdepth 5 -name printer.cfg -type f 2>/dev/null | sed "s#^$R##" | head -n 20
+			done >>"$T/cfgs"
+		fi
+		KCFG=$(head -n 1 "$T/cfgs")
+		[ "$(wc -l <"$T/cfgs")" -gt 1 ] && note "more than one printer.cfg found: $(tr '\n' ' ' <"$T/cfgs" | redact)"
+	fi
+	CDIR=""; [ -n "$KCFG" ] && CDIR=$(dirname "$KCFG")
+	: >"$T/kfiles"
+	if [ -n "$CDIR" ]; then
+		# printer.cfg first, then the other configs (depth 2), no backups or secrets
+		{ echo "$KCFG"; find "$R$CDIR" -maxdepth 3 -type f \( -name '*.cfg' -o -name '*.conf' \) 2>/dev/null | sed "s#^$R##" | sort; } |
+			awk '!seen[$0]++' | head -n 200 | while read -r f; do
+				b=${f##*/}
+				# hidden folders (.git, .moonraker_database, ...) are skipped
+				case ${f#"$CDIR"/} in .* | */.*) [ "$f" = "$KCFG" ] || continue ;; esac
+				case $b in printer-[0-9]*_[0-9]*.cfg | *secret* | *.env | *password* | *token* | .*) continue ;; esac
+				rel=${f#"$CDIR"/}
+				[ "$f" = "$KCFG" ] && rel=printer.cfg
+				savef "$f" "klipper/$rel"
+				[ -e "$W/raw/klipper/$rel" ] && echo "raw/klipper/$rel" >>"$T/kfiles"
+			done
+		# [include] files that live outside the config folder, followed a few
+		# levels deep (vendor configs often include more from /usr/share etc.)
+		sed "s#^raw/klipper/#$CDIR/#; s#^$CDIR/printer.cfg\$#$KCFG#" "$T/kfiles" >"$T/korig"
+		: >"$T/kscanned"
+		for _pass in 1 2 3 4 5; do
+			# (busybox grep -f with an empty file matches every line)
+			if [ -s "$T/kscanned" ]; then
+				grep -vxF -f "$T/kscanned" "$T/korig" >"$T/ktodo" 2>/dev/null || : >"$T/ktodo"
+			else
+				cp "$T/korig" "$T/ktodo"
+			fi
+			[ -s "$T/ktodo" ] || break
+			cat "$T/ktodo" >>"$T/kscanned"
+			while read -r src; do
+				sed -n 's/^\[include  *\(.*\)\][ \t]*$/\1/p' "$R$src" 2>/dev/null | while read -r inc; do
+					case $inc in /*) p=$inc ;; *) p="$(dirname "$src")/$inc" ;; esac
+					# shellcheck disable=SC2086 # the include may be a glob
+					for f in "$R"$p; do
+						[ -f "$f" ] || continue
+						f=${f#"$R"}
+						grep -qxF "$f" "$T/korig" && continue
+						echo "$f" >>"$T/korig"
+						case $f in
+						"$CDIR"/*) rel=${f#"$CDIR"/} ;;
+						*) rel="outside/$(printf '%s' "$f" | tr '/' '_')" ;;
+						esac
+						savef "$f" "klipper/$rel"
+						[ -e "$W/raw/klipper/$rel" ] && echo "raw/klipper/$rel" >>"$T/kfiles"
+					done
+				done
+			done <"$T/ktodo"
+		done
+		rm -f "$T/korig" "$T/kscanned" "$T/ktodo"
+		sort -u "$T/kfiles" -o "$T/kfiles"
+		# move printer.cfg to the front of the list
+		{ grep -x 'raw/klipper/printer.cfg' "$T/kfiles"; grep -vx 'raw/klipper/printer.cfg' "$T/kfiles"; } >"$T/kf2"
+		mv "$T/kf2" "$T/kfiles"
+		# moonraker.conf: the one Moonraker runs with, else next to the config
+		mconf=""
+		if [ -n "$MOON_CMD" ]; then
+			mconf=$(printf '%s\n' "$MOON_CMD" | awk '{ for (i = 1; i < NF; i++) if ($i == "-c" || $i == "--configfile") print $(i + 1) }' | head -n 1)
+		fi
+		if [ -n "$mconf" ] && ex "$mconf" && [ "$mconf" != "$CDIR/moonraker.conf" ]; then
+			savef "$mconf" klipper/moonraker-running.conf
+			[ -e "$W/raw/klipper/moonraker-running.conf" ] && echo raw/klipper/moonraker-running.conf >>"$T/kfiles"
+		fi
+		for m in "$CDIR/moonraker.conf" "$CDIR/../moonraker.conf"; do
+			[ -e "$W/raw/klipper/moonraker.conf" ] && break
+			ex "$m" && savef "$m" klipper/moonraker.conf && echo raw/klipper/moonraker.conf >>"$T/kfiles"
+		done
+	else
+		note "no printer.cfg found"
+	fi
+	# klippy log: the start-up lines only (versions, MCU identities)
+	if [ -z "$KLOG" ] || ! ex "$KLOG"; then
+		KLOG=""
+		for l in "$CDIR/../logs/klippy.log" /tmp/klippy.log /var/log/klippy.log /usr/data/printer_data/logs/klippy.log /home/*/printer_data/logs/klippy.log /data/logs/klippy.log /mnt/UDISK/printer_data/logs/klippy.log; do
+			[ -n "$l" ] && ex "$l" && { KLOG=$l; break; }
+		done
+	fi
+	if [ -n "$KLOG" ]; then
+		grep -a -E '^(Starting Klippy|Args:|Git version|Branch:|Remote:|Tracked URL:|CPU:|Python:|Start printer at|Loaded MCU|MCU .* config:|Configured MCU|mcu .*: Starting|Untracked files:|Modified files:|Klipper state:|webhooks client|Extruder max_extrude_ratio|Unable to |Error|Config error)' "$R$KLOG" 2>/dev/null |
+			grep -v '^Stats ' | tail -n 400 >"$T/klog"
+		save klipper/klippy-log-startup.txt 128 <"$T/klog"
+		KVER=$(sed -n "s/^Git version: *'\{0,1\}\([^']*\)'\{0,1\}.*/\1/p" "$T/klog" | tail -n 1)
+	else
+		: >"$T/klog"
+		note "no klippy.log found"
+	fi
+	if [ -n "$KDIR" ]; then
+		[ -n "$KVER" ] || KVER=$(rd1 "$KDIR/klippy/.version")
+		if [ -z "$KVER" ] && have git; then
+			KVER=$(git -C "$KDIR" describe --tags --always 2>/dev/null </dev/null)
+		fi
+		# compare module file names with upstream Klipper
+		for sub in extras kinematics; do
+			ex "$KDIR/klippy/$sub" || continue
+			if [ $sub = extras ]; then up=$UPSTREAM_EXTRAS; else up=$UPSTREAM_KINEMATICS; fi
+			up=$(printf '%s' "$up" | tr '\n' ' ')
+			for f in "$R$KDIR/klippy/$sub"/*; do
+				[ -e "$f" ] || continue
+				n=${f##*/}
+				case $n in __pycache__ | *.pyc | *.pyo) continue ;; esac
+				mod=${n%.py}
+				case " $up " in *" $mod "*) ;; *) [ $sub = extras ] && echo "$n" || echo "kinematics/$n" ;; esac
+			done
+		done >"$T/nonup"
+		[ -s "$T/nonup" ] && note "non_upstream_extras: file names not in upstream Klipper as of $UPSTREAM_DATE (newer upstream modules show up here too)"
+		# shellcheck disable=SC2012 # plain listing for people to read
+		ls -la "$R$KDIR/klippy/extras" 2>/dev/null | awk '{ print $5, $NF }' | save klipper/extras-listing.txt
+		# shellcheck disable=SC2012
+		ls -la "$R$KDIR/klippy/kinematics" 2>/dev/null | awk '{ print $5, $NF }' | save klipper/kinematics-listing.txt
+		# shellcheck disable=SC2012
+		ls "$R$KDIR" 2>/dev/null | save klipper/klipper-dir-listing.txt
+	else
+		: >"$T/nonup"
+		note "Klipper source folder not found"
+	fi
+	# [mcu] sections from the copied (already redacted) configs
+	while read -r f; do cat "$W/$f"; echo; done 2>/dev/null <"$T/kfiles" | awk '
+		# "-" for empty fields: tabs are IFS white space, so sh read would merge them
+		function flush() { if (name != "") print name "\t" (ser == "" ? "-" : ser) "\t" can "\t" (baud == "" ? "-" : baud); name = "" }
+		/^\[/ { flush(); if ($0 ~ /^\[mcu( [^]]*)?\]/) { s = $0; sub(/^\[mcu ?/, "", s); sub(/\].*/, "", s); name = (s == "" ? "mcu" : s); ser = ""; can = 0; baud = "" } next }
+		name != "" && /^[ \t]*serial[ \t]*[:=]/ { v = $0; sub(/^[ \t]*serial[ \t]*[:=][ \t]*/, "", v); sub(/[ \t]*[#;].*/, "", v); ser = v }
+		name != "" && /^[ \t]*canbus_uuid[ \t]*[:=]/ { can = 1 }
+		name != "" && /^[ \t]*baud[ \t]*[:=]/ { v = $0; sub(/^[ \t]*baud[ \t]*[:=][ \t]*/, "", v); sub(/[ \t]*[#;].*/, "", v); baud = v }
+		END { flush() }' | awk -F'\t' '!seen[$1]++' >"$T/mcus"
+	PY=""
+	if [ -n "$PYEXE" ] && [ -z "$R" ]; then
+		PY=$("$PYEXE" --version 2>&1 </dev/null | head -n 1)
+	fi
+	[ -n "$PY" ] || PY=$(out python3 python3 --version 2>&1 | head -n 1)
+	[ -n "$PY" ] || PY=$(out python python --version 2>&1 | head -n 1)
+	[ -n "$PY" ] || PY=$(sed -n 's/^Python: *//p' "$T/klog" | tail -n 1 | tr -d "'")
+	PY=${PY#Python }
+}
+
+# mcu_info NAME FIELD: chip / firmware from the klippy start-up lines
+mcu_info() {
+	case $2 in
+	chip) grep "^MCU '$1' config:" "$T/klog" | tail -n 1 | tr ' ' '\n' | sed -n 's/^MCU=//p' | head -n 1 ;;
+	fw) grep "^Loaded MCU '$1'" "$T/klog" | tail -n 1 | sed -n "s/^Loaded MCU '[^']*' [0-9]* commands (\([^ ]*\) .*/\1/p" ;;
+	esac
+}
+
+collect_free() {
+	out df-k df -k | awk 'NR > 1 {
+		if (NF == 1) { dev = $1; getline; $0 = dev " " $0 }
+		if ($NF ~ /^\// && $4 ~ /^[0-9]+$/ && $1 !~ /^(proc|sysfs|devpts|cgroup|debugfs|securityfs|pstore|configfs|bpf|tracefs)$/) printf "%s\t%.0f\n", $NF, $4 * 1024
+	}' | while IFS='	' read -r mnt fb; do
+		[ -f "$R$mnt" ] && continue
+		printf '%s\t%s\n' "$mnt" "$fb"
+	done >"$T/free"
+}
+
+# ---------------------------------------------------------------- JSON
+
+lines_to_objs() { # FILE then pairs of key:type, from TSV columns
+	_f=$1; shift
+	_spec="$*"
+	awk -F'\t' -v spec="$_spec" "$ESC_AWK"'
+	BEGIN { n = split(spec, s, " ") }
+	length($0) {
+		o = "{"
+		for (i = 1; i <= n; i++) {
+			split(s[i], kt, ":"); v = $i
+			if (kt[2] == "s") val = (v == "" ? "null" : "\"" e(v) "\"")
+			else if (kt[2] == "i") val = (v ~ /^[0-9]+$/ ? v : "null")
+			else if (kt[2] == "b") val = (v == "1" || v == "true" ? "true" : "false")
+			else if (kt[2] == "l") { m = split(v, li, ";"); val = "["; c = 0; for (j = 1; j <= m; j++) { x = li[j]; sub(/^ +/, "", x); sub(/ +$/, "", x); if (x != "") val = val (c++ ? "," : "") "\"" e(x) "\"" } val = val "]" }
+			o = o (i > 1 ? "," : "") "\"" kt[1] "\":" val
+		}
+		a = a (r++ ? "," : "") o "}"
+	}
+	END { printf "[%s]", a }' "$_f"
+}
+
+write_json() {
+	J="$W/survey.json"
+	# serial ports with Klipper use
+	: >"$T/serial2"
+	while IFS='	' read -r path drv; do
+		used=0
+		if grep -qx "$path" "$T/klippy-fds" 2>/dev/null; then used=1; fi
+		while IFS='	' read -r mn ms mc mb; do
+			[ "$ms" != - ] || continue
+			[ "$ms" = "$path" ] && used=1
+			case $ms in /dev/serial/*)
+				[ -z "$R" ] && t=$(readlink -f "$ms" 2>/dev/null) && [ "$t" = "$path" ] && used=1 ;;
+			esac
+		done <"$T/mcus"
+		printf '%s\t%s\t%s\n' "$path" "$drv" "$used" >>"$T/serial2"
+	done <"$T/serial"
+	: >"$T/mcus2"
+	while IFS='	' read -r mn ms mc mb; do
+		[ "$ms" = - ] && ms=""
+		[ "$mb" = - ] && mb=""
+		printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$mn" "$ms" "$mc" "$mb" "$(mcu_info "$mn" chip)" "$(mcu_info "$mn" fw)" >>"$T/mcus2"
+	done <"$T/mcus"
+
+	{
+		printf '{\n"schema":%s,\n"tool":"kiln-survey",\n"version":"%s",\n' "$SCHEMA" "$VERSION"
+		printf '"collected":%s,\n' "$(js "$COLLECTED")"
+		printf '"soc":{"model":%s,"compatible":%s,"cpu_model":%s,"cores":%s,"arch":%s},\n' \
+			"$(js "$SOC_MODEL")" "$(printf '%s\n' "$DT_COMPAT" | jarr)" "$(js "$CPU_MODEL")" "$(ji "$CORES")" "$(js "$ARCH")"
+		printf '"memory_kb":%s,\n' "$(ji "$MEM_KB")"
+		printf '"storage":[%s],\n' "$(paste -sd, "$T/storage" 2>/dev/null || tr '\n' ',' <"$T/storage" | sed 's/,$//')"
+		printf '"kernel":{"release":%s,"version":%s,"cmdline":%s,"dt_model":%s,"dt_compatible":%s,"modules":%s},\n' \
+			"$(js "$K_RELEASE")" "$(js "$K_VERSION")" "$(js "$K_CMDLINE")" "$(js "$DT_MODEL")" \
+			"$(printf '%s\n' "$DT_COMPAT" | jarr)" "$(jarr <"$T/modules")"
+		printf '"bootloader":{"type":%s,"env_available":%s},\n' "$(js "$BOOT_TYPE")" "$(jb "$ENV_OK")"
+		printf '"init":{"type":%s,"services":%s},\n' "$(js "$INIT_TYPE")" "$(jarr <"$T/services")"
+		printf '"serial_ports":%s,\n' "$(lines_to_objs "$T/serial2" path:s driver:s used_by_klipper:b)"
+		printf '"usb":%s,\n' "$(cut -f2- "$T/usb" | lines_to_objs - id:s name:s driver:s)"
+		printf '"display":{"framebuffers":%s,"drm":%s,"touch":%s},\n' \
+			"$(lines_to_objs "$T/fb" name:s id:s resolution:s bpp:i)" \
+			"$(lines_to_objs "$T/drm" name:s status:s mode:s driver:s)" "$(jarr <"$T/touch")"
+		printf '"cameras":%s,\n' "$(lines_to_objs "$T/cams" device:s name:s)"
+		printf '"buses":{"i2c":%s,"spi":%s,"gpiochips":%s},\n' \
+			"$(lines_to_objs "$T/i2c" bus:s name:s devices:l)" "$(lines_to_objs "$T/spi" device:s modalias:s driver:s)" \
+			"$(lines_to_objs "$T/gpio" name:s label:s base:i ngpio:i)"
+		printf '"audio":%s,\n' "$(jarr <"$T/audio")"
+		printf '"network":{"interfaces":%s},\n' "$(lines_to_objs "$T/net" name:s driver:s wireless:b)"
+		printf '"klipper":{"config_dir":%s,"files":%s,"version":%s,"mcus":%s,"non_upstream_extras":%s},\n' \
+			"$(js "$CDIR")" "$(jarr <"$T/kfiles")" "$(js "$KVER")" \
+			"$(lines_to_objs "$T/mcus2" name:s serial:s canbus_uuid_redacted:b baud:i chip:s firmware:s)" "$(jarr <"$T/nonup")"
+		printf '"python":%s,\n' "$(js "$PY")"
+		printf '"vendor_processes":%s,\n' "$(jarr <"$T/vendor")"
+		printf '"free_space":%s,\n' "$(lines_to_objs "$T/free" mount:s free_bytes:i)"
+		printf '"notes":%s\n}\n' "$(jarr <"$T/notes")"
+	} | redact json >"$J"
+}
+
+# ---------------------------------------------------------------- ssh mode
+
+ssh_mode() {
+	target=$1
+	dest=${OUTDIR:-.}
+	[ -d "$dest" ] || { say "local folder $dest does not exist"; exit 1; }
+	lt=$(mktemp -d 2>/dev/null || { d="${TMPDIR:-/tmp}/kiln-survey-ssh.$$"; mkdir -m 700 "$d" && echo "$d"; }) || exit 1
+	# shellcheck disable=SC2086 # SSH_OPTS holds several words
+	set -- -o ControlMaster=auto -o "ControlPath=$lt/c" -o ControlPersist=120 $SSH_OPTS
+	ropts="--remote --max-kb $MAX_KB"
+	[ -n "$REMOTE_DIR" ] && ropts="$ropts -o '$REMOTE_DIR'"
+	say "running on $target"
+	# shellcheck disable=SC2029 # expanded on purpose
+	ssh "$@" "$target" "sh -s -- $ropts" <"$0" | tee "$lt/log"
+	res=$(sed -n 's/^RESULT: //p' "$lt/log" | tail -n 1)
+	if [ -z "$res" ]; then
+		say "the survey did not finish on the printer (see the messages above)"
+		ssh "$@" -O exit "$target" 2>/dev/null; rm -rf "$lt"; exit 1
+	fi
+	name=${res##*/}
+	# shellcheck disable=SC2029
+	if scp -O "$@" "$target:$res" "$dest/$name" 2>/dev/null || scp "$@" "$target:$res" "$dest/$name" 2>/dev/null ||
+		ssh "$@" "$target" "cat '$res'" >"$dest/$name"; then
+		ok=1
+	else
+		ok=0
+	fi
+	# remove only the survey's own folder on the printer
+	# shellcheck disable=SC2029
+	ssh "$@" "$target" "rm -f '$res' && rmdir '${res%/*}'" || say "could not remove ${res%/*} on the printer"
+	ssh "$@" -O exit "$target" 2>/dev/null
+	rm -rf "$lt"
+	if [ "$ok" = 1 ] && [ -s "$dest/$name" ]; then
+		say "saved $dest/$name"
+		echo "RESULT: $dest/$name"
+	else
+		say "copy back failed"; exit 1
+	fi
+}
+
+# ---------------------------------------------------------------- main
+
+main() {
+	OUTDIR=""; SSH_TARGET=""; REMOTE=0; REDACT_ONLY=0; REMOTE_DIR=""; SSH_OPTS=""
+	while [ $# -gt 0 ]; do
+		case $1 in
+		-o) OUTDIR=$2; shift ;;
+		--ssh) SSH_TARGET=$2; shift ;;
+		--remote-dir) REMOTE_DIR=$2; shift ;;
+		--ssh-opt) SSH_OPTS="$SSH_OPTS -o $2"; shift ;;
+		--remote) REMOTE=1 ;;
+		--max-kb) MAX_KB=$2; shift ;;
+		--redact) REDACT_ONLY=1 ;;
+		--host) HOSTNAME_RAW=$(printf '%s' "$2" | tr -cd 'A-Za-z0-9._-'); shift ;;
+		--version) echo "kiln-survey $VERSION"; return 0 ;;
+		-h | --help) usage; return 0 ;;
+		*) usage >&2; return 2 ;;
+		esac
+		shift
+	done
+	case $MAX_KB in '' | *[!0-9]*) say "--max-kb needs a number"; return 2 ;; esac
+	if [ "$REDACT_ONLY" = 1 ]; then redact text <&3; return 0; fi
+	if [ -n "$SSH_TARGET" ]; then ssh_mode "$SSH_TARGET"; return $?; fi
+
+	umask 077
+	base=${OUTDIR:-${TMPDIR:-/tmp}}
+	[ -d "$base" ] || { say "output folder $base does not exist"; return 1; }
+	free=$(df -k "$base" 2>/dev/null | awk 'NR > 1 { v = (NF >= 6 ? $4 : $3) } END { print v + 0 }')
+	if [ "${free:-0}" -gt 0 ] && [ "$free" -lt "$MIN_FREE_KB" ]; then
+		say "only $free KB free in $base; need $MIN_FREE_KB KB. Use -o with a folder on a bigger disk."
+		return 1
+	fi
+	[ "${free:-0}" -gt 0 ] && [ $((free / 3)) -lt "$MAX_KB" ] && MAX_KB=$((free / 3))
+	stamp=$(date -u +%Y%m%d-%H%M%S)
+	COLLECTED=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+	TOP=$(mktemp -d "$base/kiln-survey.XXXXXX" 2>/dev/null) || {
+		TOP="$base/kiln-survey.$$"; mkdir "$TOP" || return 1
+	}
+	NAME="kiln-survey-$stamp"
+	W="$TOP/$NAME"; T="$TOP/.work"
+	mkdir -p "$W/raw" "$T" || return 1
+	: >"$T/notes"
+	trap 'rm -rf "$TOP"; exit 130' INT TERM HUP
+
+	HOSTNAME_RAW=$(rd1 /proc/sys/kernel/hostname)
+	[ -n "$HOSTNAME_RAW" ] || HOSTNAME_RAW=$(out hostname hostname)
+	HOSTNAME_RAW=$(printf '%s' "$HOSTNAME_RAW" | tr -cd 'A-Za-z0-9._-')
+	case $(printf '%s' "$HOSTNAME_RAW" | tr '[:upper:]' '[:lower:]') in
+	localhost | buildroot | klipper | printer | mainsailos | fluiddpi | raspberrypi | debian | ubuntu | armbian | openwrt | \
+		kiln | ad5x | ad5m | creality | k1 | k1c | k1max | k2 | sovol | elegoo | qidi | anycubic | voron | mks | orangepi | btt-cb1 | \
+		none | '' | ? | ??)
+		[ -n "$HOSTNAME_RAW" ] && note "host name left as is: it is a common default name"
+		HOSTNAME_RAW="" ;;
+	esac
+	[ "$(id -u 2>/dev/null)" = 0 ] || [ -n "$R" ] || note "not run as root: some files (dmesg, boot media, klippy fds) may be missing"
+
+	KLIPPY_PID=""; KLIPPY_CMD=""; PYEXE=""; HOST_PID=""; HOST_CMD=""; MOON_CMD=""
+	say "collecting system info"; collect_system
+	say "kernel"; collect_kernel
+	say "boot loader"; collect_bootloader
+	say "storage"; collect_storage
+	say "init and processes"; collect_init; collect_processes
+	say "serial, usb, display, buses"; collect_serial; collect_usb; collect_display; collect_misc_hw
+	say "klipper"; collect_klipper
+	collect_free
+	write_json
+	rm -rf "$T"
+	out="$TOP/$NAME.tar.gz"
+	if ! tar -czf "$out" -C "$TOP" "$NAME" 2>/dev/null; then
+		tar -cf - -C "$TOP" "$NAME" | gzip -c >"$out" || { say "could not write $out"; rm -rf "$TOP"; return 1; }
+	fi
+	rm -rf "${W:?}"
+	if [ "$REMOTE" != 1 ] && mv "$out" "$base/$NAME.tar.gz" 2>/dev/null; then
+		out="$base/$NAME.tar.gz"; rmdir "$TOP" 2>/dev/null
+	fi
+	say "done: $(wc -c <"$out" | tr -d ' ') bytes"
+	[ "$REMOTE" = 1 ] || say "share it only after looking through it; see survey/README.md"
+	echo "RESULT: $out"
+}
+
+# stdin is closed for everything the survey runs (it may be the script itself,
+# piped over ssh); --redact reads the original stdin through fd 3
+main "$@" 3<&0 </dev/null

@@ -1,0 +1,12 @@
+#!/usr/bin/env python3
+"""kiln-unpack: unpack a vendor printer update file or image. See README.md."""
+
+import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+
+from kilnunpack.cli import main  # noqa: E402
+
+if __name__ == "__main__":
+    sys.exit(main())

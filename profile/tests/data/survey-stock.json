@@ -1,0 +1,28 @@
+{
+  "schema": 1,
+  "soc": {"model": "Ingenic X2600", "compatible": ["ingenic,x2600"], "cpu_model": "Ingenic Xburst2 V0.0  FPU V0.0", "cores": 2, "arch": "mips"},
+  "memory_kb": 221000,
+  "storage": [
+    {"device": "/dev/mmcblk0", "type": "emmc", "size_bytes": 7818182656, "partitions": [
+      {"name": "mmcblk0p1", "label": "kernel", "size_bytes": 8388608, "fs": null, "mount": null},
+      {"name": "mmcblk0p2", "label": "rootfs", "size_bytes": 104857600, "fs": "squashfs", "mount": "/"},
+      {"name": "mmcblk0p3", "label": "kernel2", "size_bytes": 8388608, "fs": null, "mount": null},
+      {"name": "mmcblk0p4", "label": "rootfs2", "size_bytes": 104857600, "fs": "squashfs", "mount": null},
+      {"name": "mmcblk0p5", "label": "ota", "size_bytes": 1048576, "fs": null, "mount": null},
+      {"name": "mmcblk0p6", "label": "usershare", "size_bytes": 1073741824, "fs": "ext4", "mount": "/usr/prog"},
+      {"name": "mmcblk0p7", "label": "userdata", "size_bytes": 6266290176, "fs": "ext4", "mount": "/usr/data"}
+    ]}
+  ],
+  "kernel": {"release": "5.10.186+", "cmdline": "console=ttyS0,115200n8 loglevel=8 mem=252M@0x0 init=/linuxrc root=/dev/mmcblk0p2 rootwait rootfstype=squashfs ro", "dt_model": "Ingenic X2600 Halley7", "dt_compatible": ["ingenic,x2600-halley7", "ingenic,x2600"], "modules": ["tsc2007_touch", "8821cu"]},
+  "serial_ports": [
+    {"path": "/dev/ttyS2", "driver": "ingenic-uart", "used_by_klipper": true},
+    {"path": "/dev/ttyS5", "driver": "ingenic-uart", "used_by_klipper": true},
+    {"path": "/dev/ttyS7", "driver": "ingenic-uart", "used_by_klipper": true}
+  ],
+  "display": {"framebuffers": [{"name": "fb0", "resolution": "800x480", "bpp": 32}], "drm": false, "touch": [{"name": "TSC2007 Touchscreen", "device": "/dev/input/event0"}]},
+  "klipper": {"config_dir": "/usr/data/config", "files": ["printer.cfg", "printer.base.cfg"], "version": "v0.10.0-flashforge", "mcus": [
+    {"name": "mcu", "serial": "/dev/ttyS2", "baud": 230400},
+    {"name": "eboard", "serial": "/dev/ttyS5", "baud": 230400}
+  ]},
+  "network": {"interfaces": [{"name": "eth0"}, {"name": "wlan0"}]}
+}

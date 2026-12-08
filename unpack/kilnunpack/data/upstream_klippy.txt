@@ -1,0 +1,47 @@
+# Every .py path ever added under klippy/ outside extras/.
+# Generated from upstream Klipper (Klipper3d/klipper) git history up to v0.13.0-827-g29d4ec2d6 (2026-11-10)
+# by unpack/tools/gen_upstream_lists.py. Names and hashes only.
+cartesian.py
+chelper.py
+chelper/__init__.py
+chipmisc.py
+clocksync.py
+configfile.py
+console.py
+corexy.py
+delta.py
+extruder.py
+fan.py
+gcode.py
+heater.py
+homing.py
+kinematics/__init__.py
+kinematics/cartesian.py
+kinematics/corexy.py
+kinematics/corexz.py
+kinematics/delta.py
+kinematics/deltesian.py
+kinematics/extruder.py
+kinematics/generic_cartesian.py
+kinematics/hybrid_corexy.py
+kinematics/hybrid_corexz.py
+kinematics/idex_modes.py
+kinematics/kinematic_stepper.py
+kinematics/none.py
+kinematics/polar.py
+kinematics/rotary_delta.py
+kinematics/winch.py
+klippy.py
+lookahead.py
+mathutil.py
+mcu.py
+msgproto.py
+parsedump.py
+pins.py
+queuelogger.py
+reactor.py
+serialhdl.py
+stepper.py
+toolhead.py
+util.py
+webhooks.py
