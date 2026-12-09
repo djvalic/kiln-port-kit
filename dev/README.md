@@ -8,10 +8,10 @@ on your computer except Docker or Podman.
 
 | Command | What it does |
 |---|---|
-| `kiln-dev setup --kiln PATH` | Builds the container images from the Kiln OS checkout at `PATH` and creates the `/work` volume. About 3 to 4 minutes the first time, under a minute after that |
+| `kiln-dev setup --kiln PATH [--work DIR]` | Builds the container images from the Kiln OS checkout at `PATH` (the private tree or the public export) and creates the `/work` volume, or uses the host folder `DIR` as `/work`. About 3 to 4 minutes the first time, under a minute after that |
 | `kiln-dev printers` | The printers the checkout can build (`buildroot/configs/*_defconfig`) |
 | `kiln-dev info` | The checkout's pins: Buildroot, Klipper, Moonraker, HelixScreen, Fluidd, Mainsail, MCU dictionaries |
-| `kiln-dev build PRINTER` | Builds the images and the update file for `PRINTER`, then runs Kiln's tests ([builder.md](../docs/builder.md)) |
+| `kiln-dev build PRINTER` | Builds the images and the update file for `PRINTER`, then runs Kiln's tests ([builder.md](../docs/builder.md)); `--mcu` builds the boards' firmware too |
 | `kiln-dev export RUN DIR` | Copies a build's output to `DIR` and checks `SHA256SUMS` |
 | `kiln-dev tests` | The test list `build` runs, and which tests need stock files |
 | `kiln-dev sim l1 FILE.gcode` | Runs a G-code file through Kiln's macros and through real Klipper, then prints a report ([emulator.md](../docs/emulator.md)) |
@@ -52,12 +52,15 @@ While the emulator runs:
 
   | Image | Built from | Adds |
   |---|---|---|
-  | `localhost/kiln-builder:<hash>` | the checkout's `tools/builder/Dockerfile`, unchanged | Kiln's own builder: the toolchain dependencies, Python, qemu-mipsel |
-  | `localhost/kiln-dev:<hash>` | this kit's `dev/Dockerfile`, target `kiln-dev` | the kit |
+  | `localhost/kiln-builder:<hash>` | the checkout's `tools/builder/Dockerfile`, unchanged; for a checkout without one (the public export) this kit's pinned copy, `dev/builder/Dockerfile` | Kiln's own builder: the toolchain dependencies, Python, qemu-mipsel |
+  | `localhost/kiln-dev:<hash>` | this kit's `dev/Dockerfile`, target `kiln-dev` | the kit; `hexdump`, Debian's Arm compiler (GCC 14.2) with newlib and the C++ library |
   | `localhost/kiln-sim:<hash>` | target `kiln-sim` | nginx, Xvfb, x11vnc, noVNC, libsodium |
 
   Each tag is a hash of the files the image is built from. When Kiln
   changes its builder, `setup` builds a new image.
+- `--work DIR` (with `setup`, kept; or with any one command) puts `/work`
+  in a host folder instead of the volume, for example on a disk with more
+  room. Use a Linux file system there (not a Mac or Windows folder).
 - The `/work` volume holds everything that is slow to make again:
   downloads (`/work/dl`), Buildroot, the Ingenic SDK, ccache, the copy of
   your checkout that builds use (`/work/kiln-src`), the emulator's
@@ -68,6 +71,19 @@ While the emulator runs:
   from `klipper.mk` and `moonraker.mk` with the patches in their package
   folders, Fluidd and Mainsail from their `.mk` and `.hash` files, and
   HelixScreen through Buildroot's own patch step.
+
+## Running kiln-dev from inside a container
+
+When `kiln-dev` itself runs in a container that has the host's Docker
+socket mounted, the paths it hands to Docker must be the host's, because
+Docker runs on the host. `kiln-dev` finds them by inspecting its own
+container's mounts (`docker inspect` of the container named in
+`/etc/hostname`, or `KILN_DEV_CONTAINER=NAME`). Set them by hand with
+`KILN_DEV_HOST_PATHS="/home/me=/srv/me-home;/data=/mnt/data"` (pairs of
+container folder and host folder). A path outside every mounted folder
+(the checkout, this kit, `--work`, an `export` folder) stops `kiln-dev`
+before anything runs, with the path named. `kiln-dev host-path PATH`
+prints the host path it would use.
 
 ## Rules this kit keeps
 
@@ -91,4 +107,5 @@ KILN_DEV_KILN=../kiln-os python3 -m unittest discover -s dev/tests
 The second form also checks `kiln-dev build` against the checkout's
 `tools/autobuild.sh`: the same build steps in the same order, the same
 Buildroot config lines, the same update-file arguments and the same test
-list.
+list. The public export has no `autobuild.sh` yet, so with it those
+checks are skipped and say why.

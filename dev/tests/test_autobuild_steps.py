@@ -3,7 +3,8 @@ build steps in the same order, the same Buildroot config additions, the same
 update-file arguments and the same test list. Kiln's builder is the
 reference; when it changes, this test says what kiln-dev must follow.
 
-Needs a Kiln OS checkout: KILN_DEV_KILN=/path/to/kiln-os (skipped without).
+Needs a Kiln OS checkout with tools/autobuild.sh: KILN_DEV_KILN=/path/to/kiln-os
+(skipped without, and for the public export, which has no autobuild.sh yet).
 Run from the repo root:  python3 -m unittest discover -s dev/tests
 """
 
@@ -29,7 +30,10 @@ def function_body(text, name):
     return m.group(1)
 
 
-@unittest.skipUnless(os.path.isfile(AUTOBUILD), "set KILN_DEV_KILN to a Kiln OS checkout")
+@unittest.skipUnless(os.path.isfile(AUTOBUILD),
+                     "no tools/autobuild.sh: set KILN_DEV_KILN to a private Kiln OS checkout "
+                     "(the public export has no autobuild.sh)" if KILN else
+                     "set KILN_DEV_KILN to a Kiln OS checkout")
 class AutobuildSteps(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

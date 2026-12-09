@@ -130,5 +130,25 @@ STOCK_PARTS = {
 }
 
 
+# Steps that stay root when the others run as the build user
+# (build.BuildUser): bwrap sandboxes, qemu-mipsel in a chroot of the
+# built image, and steps that write into Buildroot's outputs. Kiln's own
+# builder runs every step as root.
+ROOT_STEPS = {
+    "plugins", "memtest", "bench-tools", "boot-eboard", "builder-tools", "camera-conf",
+    "config-templates", "kernel-fallback", "watchdog", "wifi", "network-nm", "helixscreen",
+    "image", "moonraker", "wizard", "mcu", "recovery", "install", "recovery-shots",
+    "root-password-images", "plugin-repos",
+}
+
+
+def files_of(cmd):
+    """The checkout's scripts a step runs (tools/..., u-boot/tools/...):
+    a step whose files are missing (the public export has few of Kiln's
+    tests yet) is skipped and named, not failed"""
+    import re
+    return sorted(set(re.findall(r"(?<![\w/$.-])((?:u-boot/)?tools/[\w./-]+\.(?:py|sh))", cmd)))
+
+
 def step_names():
     return [n for n, _ in STEPS]

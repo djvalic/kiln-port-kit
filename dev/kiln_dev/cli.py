@@ -14,14 +14,16 @@ from . import __version__
 HELP = """\
 Kiln OS device-maintainer tools (kiln-port-kit %s).
 
-The Kiln OS checkout is mounted read-only at /kiln; /work is the volume for
-Buildroot, downloads, caches and outputs.
+The Kiln OS checkout is mounted read-only at /kiln; /work is the volume (or
+the host folder given with --work) for Buildroot, downloads, caches and
+outputs.
 
 commands:
   printers               the printers the checkout can build
   info                   the checkout's pins (Klipper, Moonraker, web UIs,
                          HelixScreen, Buildroot, SDK) and git state
   build PRINTER          build PRINTER's image, update files and run the tests
+                         (--mcu: the boards' firmware too)
   tests                  the test list a build runs
   sim l1 FILE.gcode      emulator layer 1: Kiln's macros (--mode macro) or
                          real Klipper in batch mode (--mode batch) on a G-code file
@@ -147,6 +149,19 @@ def parser():
     s.add_argument("--with-stock-files", action="store_true",
                    help="also copy the checkout's git-ignored firmware/ (stock files for "
                    "tools/test_install.sh); never put them in anything you publish")
+    s.add_argument("--mcu", action="store_true",
+                   help="also build the boards' firmware with the checkout's tools/build_mcu.sh "
+                   "--printer PRINTER (before the tests; output in mcu/)")
+    s.add_argument("--mcu-args", metavar="ARGS",
+                   help="more arguments for build_mcu.sh, one string (--mcu-args='--stage-b --bench')")
+    s.add_argument("--arm-toolchain", metavar="NAME",
+                   help="the Arm compiler for --mcu and the tests: system (the image's "
+                   "gcc-arm-none-eabi) or a pinned Arm GNU toolchain (10.3-2021.10), fetched into "
+                   "/work/toolchains once; default: the printer's (printers.MCU, or the "
+                   "checkout's tools/arm_toolchain.version)")
+    s.add_argument("--tests-as-root", action="store_true",
+                   help="run the tests as root, as Kiln's own builder does (default: as a user "
+                   "with your uid; several tests refuse root)")
     s.set_defaults(func=cmd_build)
 
     from .sim import main as sim_main

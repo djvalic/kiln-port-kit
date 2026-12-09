@@ -1,10 +1,13 @@
 #!/usr/bin/env bash
 # kiln-dev: Kiln OS device-maintainer tools in a container (dev/README.md).
 #
-#   kiln-dev setup --kiln PATH   build the container images from the Kiln OS
+#   kiln-dev setup --kiln PATH [--work DIR]
+#                                build the container images from the Kiln OS
 #                                checkout at PATH (its tools/builder/Dockerfile,
-#                                then this kit's dev/Dockerfile on top) and
-#                                create the /work volume
+#                                or this kit's pinned copy in dev/builder/ for
+#                                a checkout without one, then this kit's
+#                                dev/Dockerfile on top) and create the /work
+#                                volume, or use the host folder DIR as /work
 #   kiln-dev build [PRINTER]     build an image for PRINTER from the checkout
 #   kiln-dev sim ...             the emulator (kiln-dev sim --help)
 #   kiln-dev export RUN DIR      copy a build's output (images, update file,
@@ -17,6 +20,13 @@
 #
 # Docker or Podman, whichever is found (KILN_DEV_ENGINE=docker|podman picks).
 # Settings (from setup) in ${XDG_CONFIG_HOME:-~/.config}/kiln-dev/config.
+# --work DIR (before or after the command, any command) uses the host
+# folder DIR as /work instead of the volume, for that command; setup keeps it.
+# Run from inside a container (the engine's socket mounted in), the paths
+# given to the engine must be the host's: kiln-dev reads them from the
+# engine (inspect of this container's mounts), or from KILN_DEV_HOST_PATHS
+# ("CONTAINER_DIR=HOST_DIR" pairs, separated by ";"), and stops early when
+# a path it needs isn't in a mounted folder.
 # Environment: KILN_DEV_VOLUME (the /work volume, default kiln-dev-work),
 # KILN_DEV_BIND (address the emulator's ports listen on, default 127.0.0.1),
 # KILN_DEV_WEB_PORT (8080), KILN_DEV_API_PORT (7125), KILN_DEV_VNC_PORT
@@ -37,14 +47,31 @@ usage() {
 	sed -n '2,/^set -euo/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//'
 }
 
-# Settings from setup: KILN, ENGINE, VOLUME, BASE_IMAGE, DEV_IMAGE, SIM_IMAGE
-KILN='' ENGINE='' VOLUME='' BASE_IMAGE='' DEV_IMAGE='' SIM_IMAGE=''
+# Settings from setup: KILN, ENGINE, VOLUME, WORK_DIR, BASE_IMAGE,
+# DEV_IMAGE, SIM_IMAGE, BUILDER (checkout or kit)
+KILN='' ENGINE='' VOLUME='' WORK_DIR='' BASE_IMAGE='' DEV_IMAGE='' SIM_IMAGE='' BUILDER=''
 if [ -f "$CONF" ]; then
 	# shellcheck disable=SC1090
 	. "$CONF"
 fi
 ENGINE=${KILN_DEV_ENGINE:-${ENGINE:-}}
 VOLUME=${KILN_DEV_VOLUME:-${VOLUME:-kiln-dev-work}}
+WORK_DIR=${KILN_DEV_WORK_DIR:-${WORK_DIR:-}}
+
+# --work DIR anywhere on the command line: taken out here
+args=()
+while [ $# -gt 0 ]; do
+	case $1 in
+	--work) WORK_DIR=${2:?--work needs a folder}; shift ;;
+	--work=*) WORK_DIR=${1#*=} ;;
+	*) args+=("$1") ;;
+	esac
+	shift
+done
+set -- ${args[@]+"${args[@]}"}
+if [ -n "$WORK_DIR" ]; then
+	case $WORK_DIR in /*) ;; *) WORK_DIR=$(pwd)/$WORK_DIR ;; esac
+fi
 
 pick_engine() {
 	[ -n "$ENGINE" ] && { command -v "$ENGINE" >/dev/null || die "$ENGINE not found"; return; }
@@ -66,12 +93,66 @@ save_conf() {
 	mkdir -p "$(dirname "$CONF")"
 	{
 		echo "# kiln-dev settings (written by kiln-dev setup)"
-		printf 'KILN=%q\nENGINE=%q\nVOLUME=%q\n' "$KILN" "$ENGINE" "$VOLUME"
-		printf 'BASE_IMAGE=%q\nDEV_IMAGE=%q\nSIM_IMAGE=%q\n' "$BASE_IMAGE" "$DEV_IMAGE" "$SIM_IMAGE"
+		printf 'KILN=%q\nENGINE=%q\nVOLUME=%q\nWORK_DIR=%q\n' "$KILN" "$ENGINE" "$VOLUME" "$WORK_DIR"
+		printf 'BASE_IMAGE=%q\nDEV_IMAGE=%q\nSIM_IMAGE=%q\nBUILDER=%q\n' "$BASE_IMAGE" "$DEV_IMAGE" \
+			"$SIM_IMAGE" "$BUILDER"
 	} > "$CONF"
 }
 
 image_exists() { "$ENGINE" image inspect "$1" >/dev/null 2>&1; }
+
+# --- host paths ---------------------------------------------------------
+# In a container: are we, and the mounts (CONTAINER_DIR=HOST_DIR lines)
+in_container() {
+	[ -n "${KILN_DEV_HOST_PATHS:-}" ] && return 0
+	[ "${KILN_DEV_NOT_IN_CONTAINER:-}" = 1 ] && return 1
+	[ -f /.dockerenv ] || [ -f /run/.containerenv ]
+}
+HOST_MOUNTS=
+host_mounts() {
+	[ -n "$HOST_MOUNTS" ] && return
+	if [ -n "${KILN_DEV_HOST_PATHS:-}" ]; then
+		HOST_MOUNTS=$(tr ';' '\n' <<< "$KILN_DEV_HOST_PATHS")
+	else
+		local me
+		me=${KILN_DEV_CONTAINER:-$(cat /etc/hostname 2>/dev/null || hostname)}
+		# shellcheck disable=SC2016
+		HOST_MOUNTS=$("$ENGINE" inspect --format \
+			'{{range .Mounts}}{{if eq .Type "bind"}}{{.Destination}}={{.Source}}{{println}}{{end}}{{end}}' \
+			"$me" 2>/dev/null) ||
+			die "running in a container, and '$ENGINE inspect $me' doesn't know it: set
+  KILN_DEV_HOST_PATHS=\"CONTAINER_DIR=HOST_DIR;...\" for the folders kiln-dev mounts (the
+  checkout, this kit, --work, export folders), or KILN_DEV_CONTAINER=NAME"
+		HOST_MOUNTS=${HOST_MOUNTS:-none=none}
+	fi
+}
+# host_path PATH: the engine's (host's) name for an absolute PATH here
+host_path() {
+	local p=$1 best='' bsrc='' line dst src
+	in_container || { echo "$p"; return; }
+	host_mounts
+	while IFS= read -r line; do
+		[ -n "$line" ] || continue
+		dst=${line%%=*} src=${line#*=}
+		dst=${dst%/}
+		case $p/ in
+		"$dst"/*) [ ${#dst} -gt ${#best} ] && { best=$dst; bsrc=${src%/}; } ;;
+		esac
+	done <<< "$HOST_MOUNTS"
+	[ -n "$best" ] || die "$p is not in a folder mounted into this container, so $ENGINE
+  can't mount it (it runs on the host): use a folder that is, or set KILN_DEV_HOST_PATHS"
+	echo "$bsrc${p#"$best"}"
+}
+
+# The /work mount: the host folder (--work) or the volume
+work_mount() {
+	if [ -n "$WORK_DIR" ]; then
+		mkdir -p "$WORK_DIR" 2>/dev/null || true
+		echo "$(host_path "$WORK_DIR"):/work"
+	else
+		echo "$VOLUME:/work"
+	fi
+}
 
 cmd_setup() {
 	local kiln='' sim=1 force=
@@ -89,18 +170,30 @@ cmd_setup() {
 	kiln=${kiln:-$KILN}
 	[ -n "$kiln" ] || die "setup needs --kiln PATH (a Kiln OS checkout)"
 	kiln=$(cd "$kiln" && pwd) || die "no folder $kiln"
-	[ -f "$kiln/tools/builder/Dockerfile" ] && [ -f "$kiln/buildroot/PINS" ] ||
-		die "$kiln is not a Kiln OS checkout (no tools/builder/Dockerfile, buildroot/PINS)"
+	[ -f "$kiln/buildroot/PINS" ] || die "$kiln is not a Kiln OS checkout (no buildroot/PINS)"
 	pick_engine
 	KILN=$kiln
-	local bh dh t0=$SECONDS
-	# The Kiln OS builder image, unchanged, from the checkout's own files
-	bh=$(hash_files "$kiln/tools/builder/Dockerfile" "$kiln/tools/builder/entrypoint.sh" \
-		"$kiln/tools/builder/binfmt.sh")
+	host_path "$KILN" >/dev/null
+	host_path "$KIT" >/dev/null
+	local bh dh t0=$SECONDS bdir f files=()
+	# The Kiln OS builder image, unchanged, from the checkout's own files;
+	# a checkout without them (the public export) gets the kit's pinned copy
+	if [ -f "$kiln/tools/builder/Dockerfile" ]; then
+		BUILDER=checkout bdir=$kiln/tools/builder
+		for f in Dockerfile entrypoint.sh binfmt.sh; do
+			[ -f "$bdir/$f" ] && files+=("$bdir/$f")
+		done
+	else
+		BUILDER=kit bdir=$KIT/dev/builder
+		files=("$bdir/Dockerfile")
+		say "the checkout has no tools/builder/ (the public export): using kiln-dev's pinned copy of" \
+			"Kiln's builder image (dev/builder/Dockerfile)"
+	fi
+	bh=$(hash_files "${files[@]}")
 	BASE_IMAGE=localhost/kiln-builder:$bh
 	if [ -n "$force" ] || ! image_exists "$BASE_IMAGE"; then
-		say "building the Kiln OS builder image $BASE_IMAGE (tools/builder/Dockerfile; ~10 min the first time)"
-		"$ENGINE" build -t "$BASE_IMAGE" -f "$kiln/tools/builder/Dockerfile" "$kiln/tools/builder"
+		say "building the Kiln OS builder image $BASE_IMAGE (${bdir#"$kiln"/}/Dockerfile; ~10 min the first time)"
+		"$ENGINE" build -t "$BASE_IMAGE" -f "$bdir/Dockerfile" "$bdir"
 	else
 		say "builder image $BASE_IMAGE is there"
 	fi
@@ -121,7 +214,10 @@ cmd_setup() {
 		fi
 	done
 	[ -n "$sim" ] || SIM_IMAGE=
-	if ! "$ENGINE" volume inspect "$VOLUME" >/dev/null 2>&1; then
+	if [ -n "$WORK_DIR" ]; then
+		mkdir -p "$WORK_DIR" 2>/dev/null || true
+		say "/work is the host folder $(host_path "$WORK_DIR") (about 60 GB after a build)"
+	elif ! "$ENGINE" volume inspect "$VOLUME" >/dev/null 2>&1; then
 		"$ENGINE" volume create "$VOLUME" >/dev/null
 		say "created the volume $VOLUME (/work: Buildroot, downloads, caches; about 60 GB after a build)"
 	fi
@@ -154,9 +250,11 @@ run_container() {
 	fi
 	# --init: a PID 1 that reaps orphans (tests check that processes they
 	# stopped are gone; a zombie would still count as running)
-	exec "$ENGINE" run --rm -i --init "${tty[@]}" "${extra[@]}" \
-		-v "$VOLUME:/work" -v "$KILN:/kiln:ro" -v "$KIT:/opt/kiln-dev:ro" \
-		-e KILN_DEV_HOST_KILN="$KILN" \
+	local wm hk hkit
+	wm=$(work_mount) hk=$(host_path "$KILN") hkit=$(host_path "$KIT")
+	exec "$ENGINE" run --rm -i --init "${tty[@]}" ${extra[@]+"${extra[@]}"} \
+		-v "$wm" -v "$hk:/kiln:ro" -v "$hkit:/opt/kiln-dev:ro" \
+		-e KILN_DEV_HOST_KILN="$hk" -e KILN_DEV_UID="$(id -u)" -e KILN_DEV_GID="$(id -g)" \
 		${opts[@]+"${opts[@]}"} "$img" ${args[@]+"${args[@]}"}
 }
 
@@ -185,8 +283,8 @@ cmd_sim() {
 			-p "$bind:${KILN_DEV_VNC_PORT:-6080}:6080")
 		local tty=()
 		[ "$ENGINE" = podman ] && tty+=(--security-opt label=disable)
-		"$ENGINE" run -d --name "$name" "${tty[@]}" "${ports[@]}" \
-			-v "$VOLUME:/work" -v "$KILN:/kiln:ro" -v "$KIT:/opt/kiln-dev:ro" \
+		"$ENGINE" run -d --name "$name" ${tty[@]+"${tty[@]}"} "${ports[@]}" \
+			-v "$(work_mount)" -v "$(host_path "$KILN"):/kiln:ro" -v "$(host_path "$KIT"):/opt/kiln-dev:ro" \
 			"$SIM_IMAGE" sim up --foreground "$@" >/dev/null
 		say "emulator starting (logs: $0 sim logs; stop: $0 sim down)"
 		say "web UI  http://$bind:${KILN_DEV_WEB_PORT:-8080}/   Moonraker http://$bind:${KILN_DEV_API_PORT:-7125}/"
@@ -205,7 +303,7 @@ cmd_sim() {
 			if [ -f "$f" ]; then
 				dir=$(cd "$(dirname "$f")" && pwd)
 				n=$((n + 1))
-				opts+=(-v "$dir:/input/$n:ro")
+				opts+=(-v "$(host_path "$dir"):/input/$n:ro")
 				args+=("$pre/input/$n/$(basename "$f")")
 			else
 				args+=("$a")
@@ -220,20 +318,29 @@ cmd_sim() {
 cmd_export() {
 	need_setup
 	[ $# -eq 2 ] || die "usage: $0 export RUN DIR"
-	local run=$1 dest
-	mkdir -p "$2"
-	dest=$(cd "$2" && pwd)
+	local run=$1 dest=$2
+	case $dest in /*) ;; *) dest=$(pwd)/$dest ;; esac
+	# made by the engine when it isn't writable here (a read-only mount in
+	# a container): the copy runs as root, then gives what it copied (and
+	# a folder the engine made) to you; checked in the container, which
+	# sees DIR either way
+	mkdir -p "$dest" 2>/dev/null || true
 	# shellcheck disable=SC2016 # the script runs in the container
-	"$ENGINE" run --rm --entrypoint sh --user "$(id -u):$(id -g)" \
-		-v "$VOLUME:/work:ro" -v "$dest:/out" "$DEV_IMAGE" -c '
-		run=$1
+	"$ENGINE" run --rm --entrypoint sh \
+		-v "$(work_mount | sed 's/$/:ro/')" -v "$(host_path "$dest"):/out" "$DEV_IMAGE" -c '
+		set -e
+		run=$1 ug=$2
 		[ "$run" = latest ] && run=$(ls -t /work/runs 2>/dev/null | head -1)
 		[ -n "$run" ] && [ -d "/work/runs/$run/output" ] ||
 			{ echo "kiln-dev: no output for run ${1} (runs: $(ls /work/runs 2>/dev/null | tr "\n" " "))" >&2; exit 1; }
-		cp -r "/work/runs/$run/output/." /out/ &&
-		cp "/work/runs/$run/summary.txt" /out/ 2>/dev/null
-		echo "kiln-dev: $run copied"' sh "$run"
-	(cd "$dest" && sha256sum -c --quiet SHA256SUMS) && say "checksums OK in $dest"
+		[ "$(stat -c %u /out)" = 0 ] && chown "$ug" /out
+		cp -r "/work/runs/$run/output/." /out/
+		cp "/work/runs/$run/summary.txt" /out/
+		for f in "/work/runs/$run/output/"* /work/runs/$run/summary.txt; do
+			chown -R "$ug" "/out/${f##*/}"
+		done
+		echo "kiln-dev: $run copied"
+		cd /out && sha256sum -c --quiet SHA256SUMS && echo "kiln-dev: checksums OK"' sh "$run" "$(id -u):$(id -g)"
 }
 
 cmd_status() {
@@ -241,7 +348,8 @@ cmd_status() {
 	echo "engine:   $ENGINE"
 	echo "settings: $CONF"
 	echo "kiln:     ${KILN:-(not set up)}"
-	echo "volume:   $VOLUME"
+	echo "builder:  ${BUILDER:-checkout} (checkout: its tools/builder/; kit: dev/builder/)"
+	if [ -n "$WORK_DIR" ]; then echo "work:     $WORK_DIR (host folder)"; else echo "volume:   $VOLUME"; fi
 	for i in "$BASE_IMAGE" "$DEV_IMAGE" "$SIM_IMAGE"; do
 		[ -n "$i" ] || continue
 		if image_exists "$i"; then echo "image:    $i"; else echo "image:    $i (missing)"; fi
@@ -264,6 +372,10 @@ shell)
 sim) shift; cmd_sim "$@" ;;
 export) shift; cmd_export "$@" ;;
 status) cmd_status ;;
+host-path)
+	# kiln-dev host-path PATH: the host's name for PATH (tests, debugging)
+	pick_engine
+	host_path "${2:?host-path PATH}" ;;
 help|-h|--help)
 	usage
 	if [ -n "$DEV_IMAGE" ] && pick_engine 2>/dev/null && image_exists "$DEV_IMAGE"; then
