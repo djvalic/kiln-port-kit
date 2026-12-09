@@ -12,11 +12,15 @@ by step.
 | `cfgdiff/` | `kiln-cfgdiff` | Compares a stock Klipper config with Kiln's AD5X config |
 | `profile/` | `kiln-profile` | Device profile format and a Buildroot board skeleton generated from it |
 | `checks/` | `kiln-checks` | Bring-up checks for each porting stage |
+| `kiln-dev`, `dev/` | `kiln-dev` | Builds Kiln OS images from your checkout in a container and runs Kiln OS in an emulator (Klipper, Moonraker, Fluidd/Mainsail, HelixScreen in a browser) |
 | `docs/` | | The porting guide |
 
-Start with `docs/porting-guide.md`. Where Kiln is heading with more than one printer (draft, not final): `ROADMAP.md`.
+Start with `docs/porting-guide.md`. Printer maintainers: `dev/README.md`
+and `docs/maintaining-a-printer.md`. Where Kiln is heading with more than
+one printer (draft, not final): `ROADMAP.md`.
 
 No vendor files are included or ever committed here: the tools work on
-files from your own printer.
+files from your own printer. `tools/check-public.sh` checks each commit
+for vendor files and private data.
 
 License: GPL-3.0 (same as Kiln OS).

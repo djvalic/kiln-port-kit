@@ -1,0 +1,274 @@
+#!/usr/bin/env bash
+# kiln-dev: Kiln OS device-maintainer tools in a container (dev/README.md).
+#
+#   kiln-dev setup --kiln PATH   build the container images from the Kiln OS
+#                                checkout at PATH (its tools/builder/Dockerfile,
+#                                then this kit's dev/Dockerfile on top) and
+#                                create the /work volume
+#   kiln-dev build [PRINTER]     build an image for PRINTER from the checkout
+#   kiln-dev sim ...             the emulator (kiln-dev sim --help)
+#   kiln-dev export RUN DIR      copy a build's output (images, update file,
+#                                SHA256SUMS) from the volume to DIR; RUN as
+#                                build printed it, or "latest"
+#   kiln-dev printers            the printers the checkout can build
+#   kiln-dev shell               a shell in the container
+#   kiln-dev status              what setup recorded, images, volume
+#   kiln-dev help                this text and the container's own help
+#
+# Docker or Podman, whichever is found (KILN_DEV_ENGINE=docker|podman picks).
+# Settings (from setup) in ${XDG_CONFIG_HOME:-~/.config}/kiln-dev/config.
+# Environment: KILN_DEV_VOLUME (the /work volume, default kiln-dev-work),
+# KILN_DEV_BIND (address the emulator's ports listen on, default 127.0.0.1),
+# KILN_DEV_WEB_PORT (8080), KILN_DEV_API_PORT (7125), KILN_DEV_VNC_PORT
+# (6080), KILN_DEV_PRIVILEGED=1|0 (--privileged; on by default for build,
+# as Kiln's own builder runs: the tests' bwrap sandboxes and qemu-mipsel's
+# binfmt entry need it; 0 turns it off and those tests fail: docs/builder.md).
+set -euo pipefail
+
+here=$(cd "$(dirname "$0")" && pwd)
+KIT=$here
+CONF_DIR=${XDG_CONFIG_HOME:-$HOME/.config}/kiln-dev
+CONF=${KILN_DEV_CONFIG:-$CONF_DIR/config}
+
+die() { echo "kiln-dev: $*" >&2; exit 1; }
+say() { echo "kiln-dev: $*" >&2; }
+
+usage() {
+	sed -n '2,/^set -euo/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//'
+}
+
+# Settings from setup: KILN, ENGINE, VOLUME, BASE_IMAGE, DEV_IMAGE, SIM_IMAGE
+KILN='' ENGINE='' VOLUME='' BASE_IMAGE='' DEV_IMAGE='' SIM_IMAGE=''
+if [ -f "$CONF" ]; then
+	# shellcheck disable=SC1090
+	. "$CONF"
+fi
+ENGINE=${KILN_DEV_ENGINE:-${ENGINE:-}}
+VOLUME=${KILN_DEV_VOLUME:-${VOLUME:-kiln-dev-work}}
+
+pick_engine() {
+	[ -n "$ENGINE" ] && { command -v "$ENGINE" >/dev/null || die "$ENGINE not found"; return; }
+	if command -v docker >/dev/null; then ENGINE=docker
+	elif command -v podman >/dev/null; then ENGINE=podman
+	else die "needs Docker or Podman"; fi
+}
+
+# sha256 of files, short: the image tags follow the content, so an unchanged
+# Dockerfile is never built again
+hash_files() {
+	local h
+	if command -v sha256sum >/dev/null; then h=$(cat "$@" | sha256sum)
+	else h=$(cat "$@" | shasum -a 256); fi
+	echo "${h:0:12}"
+}
+
+save_conf() {
+	mkdir -p "$(dirname "$CONF")"
+	{
+		echo "# kiln-dev settings (written by kiln-dev setup)"
+		printf 'KILN=%q\nENGINE=%q\nVOLUME=%q\n' "$KILN" "$ENGINE" "$VOLUME"
+		printf 'BASE_IMAGE=%q\nDEV_IMAGE=%q\nSIM_IMAGE=%q\n' "$BASE_IMAGE" "$DEV_IMAGE" "$SIM_IMAGE"
+	} > "$CONF"
+}
+
+image_exists() { "$ENGINE" image inspect "$1" >/dev/null 2>&1; }
+
+cmd_setup() {
+	local kiln='' sim=1 force=
+	while [ $# -gt 0 ]; do
+		case $1 in
+		--kiln) kiln=${2:?--kiln needs a path}; shift ;;
+		--kiln=*) kiln=${1#*=} ;;
+		--no-sim) sim= ;;
+		--rebuild) force=1 ;;
+		-h|--help) echo "usage: kiln-dev setup --kiln PATH [--no-sim] [--rebuild]"; return 0 ;;
+		*) die "setup: unknown option $1" ;;
+		esac
+		shift
+	done
+	kiln=${kiln:-$KILN}
+	[ -n "$kiln" ] || die "setup needs --kiln PATH (a Kiln OS checkout)"
+	kiln=$(cd "$kiln" && pwd) || die "no folder $kiln"
+	[ -f "$kiln/tools/builder/Dockerfile" ] && [ -f "$kiln/buildroot/PINS" ] ||
+		die "$kiln is not a Kiln OS checkout (no tools/builder/Dockerfile, buildroot/PINS)"
+	pick_engine
+	KILN=$kiln
+	local bh dh t0=$SECONDS
+	# The Kiln OS builder image, unchanged, from the checkout's own files
+	bh=$(hash_files "$kiln/tools/builder/Dockerfile" "$kiln/tools/builder/entrypoint.sh" \
+		"$kiln/tools/builder/binfmt.sh")
+	BASE_IMAGE=localhost/kiln-builder:$bh
+	if [ -n "$force" ] || ! image_exists "$BASE_IMAGE"; then
+		say "building the Kiln OS builder image $BASE_IMAGE (tools/builder/Dockerfile; ~10 min the first time)"
+		"$ENGINE" build -t "$BASE_IMAGE" -f "$kiln/tools/builder/Dockerfile" "$kiln/tools/builder"
+	else
+		say "builder image $BASE_IMAGE is there"
+	fi
+	dh=$(hash_files "$KIT/dev/Dockerfile" <(echo "$bh"))
+	DEV_IMAGE=localhost/kiln-dev:$dh
+	SIM_IMAGE=localhost/kiln-sim:$dh
+	local targets=(kiln-dev)
+	[ -n "$sim" ] && targets+=(kiln-sim)
+	for t in "${targets[@]}"; do
+		local img=$DEV_IMAGE
+		[ "$t" = kiln-sim ] && img=$SIM_IMAGE
+		if [ -n "$force" ] || ! image_exists "$img"; then
+			say "building $img (dev/Dockerfile, target $t)"
+			"$ENGINE" build -t "$img" --target "$t" --build-arg "BASE=$BASE_IMAGE" \
+				-f "$KIT/dev/Dockerfile" "$KIT"
+		else
+			say "$img is there"
+		fi
+	done
+	[ -n "$sim" ] || SIM_IMAGE=
+	if ! "$ENGINE" volume inspect "$VOLUME" >/dev/null 2>&1; then
+		"$ENGINE" volume create "$VOLUME" >/dev/null
+		say "created the volume $VOLUME (/work: Buildroot, downloads, caches; about 60 GB after a build)"
+	fi
+	save_conf
+	say "ready in $(( (SECONDS - t0) / 60 )) min $(( (SECONDS - t0) % 60 )) s; settings in $CONF"
+	say "next: $0 printers, $0 build ad5x, $0 sim --help"
+}
+
+need_setup() {
+	pick_engine
+	[ -n "$KILN" ] && [ -n "$DEV_IMAGE" ] || die "run '$0 setup --kiln PATH' first"
+	[ -d "$KILN" ] || die "the Kiln OS checkout $KILN is gone (run setup again)"
+	image_exists "$DEV_IMAGE" || die "image $DEV_IMAGE missing (run '$0 setup' again)"
+}
+
+# run_container IMAGE [ENGINE OPTIONS...] -- [ARGS for python -m kiln_dev]
+run_container() {
+	local img=$1; shift
+	local opts=() args=()
+	while [ $# -gt 0 ] && [ "$1" != -- ]; do opts+=("$1"); shift; done
+	[ $# -gt 0 ] && shift
+	args=("$@")
+	local tty=()
+	[ -t 0 ] && [ -t 1 ] && tty=(-t)
+	local extra=()
+	[ "$ENGINE" = podman ] && extra+=(--security-opt label=disable)
+	if [ "${KILN_DEV_PRIVILEGED:-}" = 1 ]; then
+		extra+=(--privileged)
+		[ -d /lib/modules ] && extra+=(-v /lib/modules:/lib/modules:ro)
+	fi
+	# --init: a PID 1 that reaps orphans (tests check that processes they
+	# stopped are gone; a zombie would still count as running)
+	exec "$ENGINE" run --rm -i --init "${tty[@]}" "${extra[@]}" \
+		-v "$VOLUME:/work" -v "$KILN:/kiln:ro" -v "$KIT:/opt/kiln-dev:ro" \
+		-e KILN_DEV_HOST_KILN="$KILN" \
+		${opts[@]+"${opts[@]}"} "$img" ${args[@]+"${args[@]}"}
+}
+
+cmd_sim() {
+	need_setup
+	{ [ -n "$SIM_IMAGE" ] && image_exists "$SIM_IMAGE"; } ||
+		die "no emulator image (run '$0 setup' without --no-sim)"
+	local name=kiln-dev-sim bind=${KILN_DEV_BIND:-127.0.0.1}
+	case ${1:-} in
+	down)
+		if "$ENGINE" rm -f "$name" >/dev/null 2>&1; then say "emulator stopped"; else say "emulator not running"; fi
+		return ;;
+	logs)
+		exec "$ENGINE" logs -f "$name" ;;
+	shell)
+		exec "$ENGINE" exec -it "$name" bash ;;
+	shot|check)
+		# inside the running emulator
+		exec "$ENGINE" exec -i "$name" python3 -m kiln_dev sim "$@" ;;
+	up)
+		shift
+		"$ENGINE" rm -f "$name" >/dev/null 2>&1 || true
+		local ports=(
+			-p "$bind:${KILN_DEV_WEB_PORT:-8080}:80"
+			-p "$bind:${KILN_DEV_API_PORT:-7125}:7125"
+			-p "$bind:${KILN_DEV_VNC_PORT:-6080}:6080")
+		local tty=()
+		[ "$ENGINE" = podman ] && tty+=(--security-opt label=disable)
+		"$ENGINE" run -d --name "$name" "${tty[@]}" "${ports[@]}" \
+			-v "$VOLUME:/work" -v "$KILN:/kiln:ro" -v "$KIT:/opt/kiln-dev:ro" \
+			"$SIM_IMAGE" sim up --foreground "$@" >/dev/null
+		say "emulator starting (logs: $0 sim logs; stop: $0 sim down)"
+		say "web UI  http://$bind:${KILN_DEV_WEB_PORT:-8080}/   Moonraker http://$bind:${KILN_DEV_API_PORT:-7125}/"
+		say "screen  http://$bind:${KILN_DEV_VNC_PORT:-6080}/vnc.html (with --layers 1,2,3)"
+		return ;;
+	l1)
+		# Files on the command line (the G-code file, --config FILE,
+		# -d NAME=FILE) are mounted read-only with their folder, so a
+		# config's includes are found. Paths that aren't files on this
+		# computer are passed on as they are (paths in the checkout).
+		shift
+		local opts=() args=() n=0 a pre f dir
+		for a in "$@"; do
+			pre='' f=$a
+			case $a in *=*) pre=${a%%=*}= f=${a#*=} ;; esac
+			if [ -f "$f" ]; then
+				dir=$(cd "$(dirname "$f")" && pwd)
+				n=$((n + 1))
+				opts+=(-v "$dir:/input/$n:ro")
+				args+=("$pre/input/$n/$(basename "$f")")
+			else
+				args+=("$a")
+			fi
+		done
+		run_container "$SIM_IMAGE" ${opts[@]+"${opts[@]}"} -- sim l1 ${args[@]+"${args[@]}"} ;;
+	*)
+		run_container "$SIM_IMAGE" -- sim "$@" ;;
+	esac
+}
+
+cmd_export() {
+	need_setup
+	[ $# -eq 2 ] || die "usage: $0 export RUN DIR"
+	local run=$1 dest
+	mkdir -p "$2"
+	dest=$(cd "$2" && pwd)
+	# shellcheck disable=SC2016 # the script runs in the container
+	"$ENGINE" run --rm --entrypoint sh --user "$(id -u):$(id -g)" \
+		-v "$VOLUME:/work:ro" -v "$dest:/out" "$DEV_IMAGE" -c '
+		run=$1
+		[ "$run" = latest ] && run=$(ls -t /work/runs 2>/dev/null | head -1)
+		[ -n "$run" ] && [ -d "/work/runs/$run/output" ] ||
+			{ echo "kiln-dev: no output for run ${1} (runs: $(ls /work/runs 2>/dev/null | tr "\n" " "))" >&2; exit 1; }
+		cp -r "/work/runs/$run/output/." /out/ &&
+		cp "/work/runs/$run/summary.txt" /out/ 2>/dev/null
+		echo "kiln-dev: $run copied"' sh "$run"
+	(cd "$dest" && sha256sum -c --quiet SHA256SUMS) && say "checksums OK in $dest"
+}
+
+cmd_status() {
+	pick_engine
+	echo "engine:   $ENGINE"
+	echo "settings: $CONF"
+	echo "kiln:     ${KILN:-(not set up)}"
+	echo "volume:   $VOLUME"
+	for i in "$BASE_IMAGE" "$DEV_IMAGE" "$SIM_IMAGE"; do
+		[ -n "$i" ] || continue
+		if image_exists "$i"; then echo "image:    $i"; else echo "image:    $i (missing)"; fi
+	done
+	"$ENGINE" ps --filter name=kiln-dev-sim --format 'emulator: {{.Status}}' 2>/dev/null || true
+}
+
+case ${1:-help} in
+setup) shift; cmd_setup "$@" ;;
+build)
+	need_setup
+	KILN_DEV_PRIVILEGED=${KILN_DEV_PRIVILEGED:-1} run_container "$DEV_IMAGE" -- "$@" ;;
+printers|info|tests)
+	need_setup
+	run_container "$DEV_IMAGE" -- "$@" ;;
+shell)
+	need_setup
+	shift
+	run_container "$DEV_IMAGE" --entrypoint bash -- "$@" ;;
+sim) shift; cmd_sim "$@" ;;
+export) shift; cmd_export "$@" ;;
+status) cmd_status ;;
+help|-h|--help)
+	usage
+	if [ -n "$DEV_IMAGE" ] && pick_engine 2>/dev/null && image_exists "$DEV_IMAGE"; then
+		echo
+		"$ENGINE" run --rm "$DEV_IMAGE" --help
+	fi ;;
+*) die "unknown command '$1' (kiln-dev help)" ;;
+esac

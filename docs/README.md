@@ -3,6 +3,10 @@
 | Page | What it is for |
 |---|---|
 | [porting-guide.md](porting-guide.md) | Start here. What Kiln OS is made of, whether your printer is a good candidate, and the stages of a port (safety, survey, device profile, kernel and root file system, Klipper, screen, updates and recovery, plugins, sharing), each with a checklist and its `kiln-checks` stage. Ends with lessons from the AD5X. |
+| [maintaining-a-printer.md](maintaining-a-printer.md) | For a printer's maintainer: the job, the status levels (official, community, experimental), the checklist, and what to run before each release candidate. |
+| [builder.md](builder.md) | `kiln-dev build`: building Kiln OS images from your own checkout in a container, the steps, the output, qemu-mipsel, Mac and Windows notes. |
+| [emulator.md](emulator.md) | `kiln-dev sim`: the emulator layers (L1 Klipper, L2 Moonraker and web UI, L3 HelixScreen), what each catches and what it can't. |
+| [updates-plugins-screens.md](updates-plugins-screens.md) | Outline: updates only for the right printer, plugins that ask for features, screens that follow features. |
 | [ad5x-specific-map.md](ad5x-specific-map.md) | Every place in the Kiln OS source that assumes the Flashforge AD5X, by layer, with how a board layer would make it general and how hard that is. Use it as the to-do list for a fork. |
 
 ## The tools
@@ -15,6 +19,7 @@ Each tool has a README in its folder with the full options.
 | [`unpack/kiln-unpack`](../unpack/) | 1 | Unpacks a vendor update or flash image. Writes `unpack.json` and the unpacked tree. |
 | [`cfgdiff/kiln-cfgdiff`](../cfgdiff/) | 1, 4 | Compares the stock Klipper config with Kiln's AD5X config. Text, `--json` or `--markdown`. |
 | [`profile/kiln-profile`](../profile/) | 2, 3 | The `device.toml` format: `validate`, `init --from` a survey, and `board -o DIR` for a Buildroot BR2_EXTERNAL board skeleton. `profile/devices/ad5x.toml` is the reference. |
+| [`kiln-dev`](../dev/) | all | Container builder and emulator: `setup`, `build PRINTER`, `export`, `sim l1 FILE.gcode`, `sim up`/`check`/`shot`. |
 | [`checks/kiln-checks`](../checks/) | all | Read-only bring-up checks over SSH and Moonraker, per stage: `survey`, `kernel`, `klipper`, `screen`, `updates`, `plugins`. |
 
 ## Kiln OS documentation
