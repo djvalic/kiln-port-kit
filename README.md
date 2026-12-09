@@ -14,7 +14,7 @@ by step.
 | `checks/` | `kiln-checks` | Bring-up checks for each porting stage |
 | `docs/` | | The porting guide |
 
-Start with `docs/porting-guide.md`.
+Start with `docs/porting-guide.md`. Where Kiln is heading with more than one printer (draft, not final): `ROADMAP.md`.
 
 No vendor files are included or ever committed here: the tools work on
 files from your own printer.
